@@ -98,7 +98,7 @@ def test_foreign_json_is_not_mistaken_for_a_vault():
 
 def test_future_format_version_is_refused_clearly():
     env = vault.seal(SAMPLE, PW)
-    env["version"] = vault.VERSION + 1
+    env["version"] = vault.VERSION_KEYS + 1     # 2 is the security-key format
     with pytest.raises(VaultError) as exc:
         vault.open_envelope(env, PW)
     assert "newer" in str(exc.value).lower()

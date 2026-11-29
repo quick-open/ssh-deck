@@ -12,6 +12,7 @@ one-line ``error: ...`` message and no traceback)::
     sshdeck sftp web put ./local.txt /tmp/remote.txt
     sshdeck keygen --type ed25519 --out ~/.ssh/id_ed25519
     sshdeck pubkey ~/.ssh/id_ed25519
+    sshdeck --key-check          # security-key diagnostics (no secrets)
 
 Passwords / passphrases are never taken from the command line -- when a session
 needs one, the CLI prompts for it (hidden) at connect time.
@@ -299,7 +300,25 @@ def build_parser():
     return p
 
 
+def _key_check():
+    """Security-key diagnostics: no vault content, no touch, no secrets."""
+    from . import passkey, masterkey, passkey_gui
+    print("\n".join(passkey.diagnose(passkey_gui.last_error_path())))
+    try:
+        sec = masterkey.passkey_section()
+        print(f"  profile vault : {masterkey.vault_path()} "
+              f"({'present' if masterkey.is_configured() else 'none'})")
+        print(f"  keys in vault : {len(passkey.keys(sec))}"
+              + (f" (key PIN {'required' if sec.get('uv') else 'not required'},"
+                 f" offered first: {bool(sec.get('prefer', True))})" if sec else ""))
+    except Exception as exc:
+        print(f"  profile vault unreadable: {exc}")
+    return 0
+
+
 def main(argv=None):
+    if (argv if argv is not None else sys.argv[1:])[:1] in (["--key-check"], ["key-check"]):
+        return _key_check()
     parser = build_parser()
     args = parser.parse_args(argv)
     try:

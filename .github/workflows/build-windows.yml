@@ -25,6 +25,8 @@ jobs:
           --collect-all paramiko
           --collect-all cryptography
           --collect-all customtkinter
+          --collect-all fido2
+          --hidden-import sshdeck.passkey --hidden-import sshdeck.passkey_gui
           ssh_deck_app.py
       - name: Stage installer inputs
         shell: pwsh

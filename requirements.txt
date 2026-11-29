@@ -7,3 +7,8 @@ darkdetect>=0.8
 # dependency via paramiko; declared explicitly because sshdeck.vault uses it
 # directly (Argon2id needs cryptography >= 44).
 cryptography>=44
+# Security-key unlock + per-connect secret release (FIDO2 hmac-secret /
+# WebAuthn PRF; Yubico, BSD-2). Optional at runtime: without it the master
+# password path is unchanged. python3-fido2 on Linux (no libfido2 needed);
+# Windows needs >= 2.0 (Windows WebAuthn API).
+fido2>=1.1

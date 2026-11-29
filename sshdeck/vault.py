@@ -189,6 +189,8 @@ def open_envelope(envelope: Dict[str, Any], passphrase: str) -> Any:
     if not isinstance(envelope, dict) or envelope.get("magic") != MAGIC:
         raise VaultError("That file is not an SSHDeck vault.")
     version = envelope.get("version")
+    if version == VERSION_KEYS:
+        return open_any(envelope, passphrase)[0]
     if version != VERSION:
         raise VaultError(
             f"This vault was written by a newer SSHDeck (format {version}).")
@@ -282,6 +284,17 @@ def change_passphrase(path: str, old: str, new: str, hint: str = None) -> None:
     Re-derives a fresh salt and nonce, so the new file shares no key material
     with the old one.
     """
+    envelope = read_envelope(path)
+    if envelope.get("version") == VERSION_KEYS:
+        if not new:
+            raise VaultError("Enter the new passphrase.")
+        data, ring = open_any(envelope, old)
+        if hint is not None:
+            ring.hint = hint
+        # same DEK, new passphrase wrap: security-key slots stay valid
+        rewrap_passphrase(ring, new)
+        write_envelope(path, seal_v2(data, ring))
+        return
     data = read_vault(path, old)
     if not new:
         raise VaultError("Enter the new passphrase.")
@@ -289,3 +302,189 @@ def change_passphrase(path: str, old: str, new: str, hint: str = None) -> None:
     # passphrase does not silently strip the reminder.
     keep = read_hint(path) if hint is None else hint
     write_vault(path, data, new, keep)
+
+
+# --------------------------------------------------------------------------- #
+# Format 2: a random data key (DEK) with key slots -- written only once a
+# security key is registered.
+# --------------------------------------------------------------------------- #
+#
+# Format 1 seals the payload with the passphrase-derived key itself, so there
+# is nothing a security key could wrap that survives a passphrase change.
+# Format 2 seals the payload with a random DEK and stores the DEK wrapped
+# twice over: once under the passphrase key ("dek_wrap") and once per
+# registered security key (the "passkeys" section, see sshdeck.passkey).
+#
+#   {"magic": "SSHDeckVault", "version": 2, "cipher": "AES-256-GCM",
+#    "kdf": {...}, "salt": b64, "dek_wrap": b64(nonce|ct)  # AAD: kdf+salt
+#    "hint": "...", "nonce": b64,
+#    "passkeys": {... credential ids, PRF inputs, wraps, mac ...},
+#    "payload": b64}        # AAD: magic, version, cipher, nonce, hint
+#
+# The payload is {"sessions": [...], "secrets": {name: {kind: sealed}}}.
+# "secrets" holds SSH passwords / key passphrases sealed to the vault's
+# release public key (X25519); its private half exists only wrapped per
+# security key, so releasing one needs a key touch (+ PIN) EVERY time.
+#
+# Vaults without security keys stay format 1, byte-for-byte what 1.4.4
+# writes. An older SSHDeck refuses a format-2 file cleanly ("written by a
+# newer SSHDeck") instead of misreading it; removing the last key writes
+# format 1 again.
+
+VERSION_KEYS = 2
+
+
+class Keyring:
+    """In-memory state of an unlocked format-2 vault."""
+
+    def __init__(self, dek, kdf, salt, dek_wrap, passkeys=None, hint=""):
+        self.dek = dek
+        self.kdf = kdf
+        self.salt = salt
+        self.dek_wrap = dek_wrap
+        self.passkeys = passkeys
+        self.hint = hint
+
+
+def _canon(obj) -> bytes:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def _wrap_aad(kdf, salt) -> bytes:
+    return b"sshdeck-dek-wrap|" + _canon({"kdf": kdf, "salt": _b64e(salt)})
+
+
+def _payload_aad_v2(nonce: bytes, hint: str) -> bytes:
+    return _canon({"magic": MAGIC, "version": VERSION_KEYS,
+                   "cipher": "AES-256-GCM", "nonce": _b64e(nonce),
+                   "hint": hint or ""})
+
+
+def new_keyring(passphrase: str, hint: str = "") -> Keyring:
+    if not _CRYPTO:
+        raise VaultError("Encryption needs the 'cryptography' package, which is missing.")
+    dek = secrets.token_bytes(KEY_BYTES)
+    ring = Keyring(dek, _default_kdf(), b"", b"", None, hint)
+    rewrap_passphrase(ring, passphrase)
+    return ring
+
+
+def rewrap_passphrase(ring: Keyring, passphrase: str) -> None:
+    """New salt, new passphrase key, same DEK: key slots stay valid."""
+    ring.kdf = _default_kdf()
+    ring.salt = secrets.token_bytes(SALT_BYTES)
+    kek = _derive(passphrase, ring.salt, ring.kdf)
+    nonce = secrets.token_bytes(NONCE_BYTES)
+    try:
+        ring.dek_wrap = nonce + AESGCM(kek).encrypt(
+            nonce, ring.dek, _wrap_aad(ring.kdf, ring.salt))
+    finally:
+        del kek
+
+
+def seal_v2(data: Any, ring: Keyring) -> Dict[str, Any]:
+    nonce = secrets.token_bytes(NONCE_BYTES)
+    plaintext = json.dumps(data, separators=(",", ":")).encode("utf-8")
+    ct = AESGCM(ring.dek).encrypt(nonce, plaintext,
+                                  _payload_aad_v2(nonce, ring.hint))
+    env = {"magic": MAGIC, "version": VERSION_KEYS, "cipher": "AES-256-GCM",
+           "kdf": ring.kdf, "salt": _b64e(ring.salt),
+           "dek_wrap": _b64e(ring.dek_wrap), "nonce": _b64e(nonce)}
+    if ring.hint:
+        env["hint"] = ring.hint
+    if ring.passkeys:
+        env["passkeys"] = ring.passkeys
+    env["payload"] = _b64e(ct)
+    return env
+
+
+def _ring_from(envelope: Dict[str, Any], dek: bytes) -> Keyring:
+    kdf = envelope.get("kdf")
+    return Keyring(dek, kdf if isinstance(kdf, dict) else {},
+                   _b64d(str(envelope.get("salt", ""))),
+                   _b64d(str(envelope.get("dek_wrap", ""))),
+                   envelope.get("passkeys") if isinstance(envelope.get("passkeys"), dict) else None,
+                   str(envelope.get("hint", "")))
+
+
+def open_v2_with_dek(envelope: Dict[str, Any], dek: bytes) -> Any:
+    nonce = _b64d(str(envelope.get("nonce", "")))
+    ct = _b64d(str(envelope.get("payload", "")))
+    try:
+        raw = AESGCM(dek).decrypt(nonce, ct, _payload_aad_v2(
+            nonce, str(envelope.get("hint", ""))))
+    except Exception:
+        raise WrongPassphrase("The key did not unlock the vault.")
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        raise VaultError(f"The vault decrypted but its contents are damaged ({exc}).")
+
+
+def dek_from_passphrase(envelope: Dict[str, Any], passphrase: str) -> bytes:
+    kdf = envelope.get("kdf")
+    if not isinstance(kdf, dict):
+        raise VaultError("The vault file is damaged (no key settings).")
+    salt = _b64d(str(envelope.get("salt", "")))
+    wrapped = _b64d(str(envelope.get("dek_wrap", "")))
+    kek = _derive(passphrase, salt, kdf)
+    try:
+        return AESGCM(kek).decrypt(wrapped[:NONCE_BYTES], wrapped[NONCE_BYTES:],
+                                   _wrap_aad(kdf, salt))
+    except Exception:
+        raise WrongPassphrase("That passphrase did not unlock the vault.")
+    finally:
+        del kek
+
+
+def open_any(envelope: Dict[str, Any], passphrase: str):
+    """``(data, ring_or_None)`` for a format 1 or 2 envelope."""
+    if isinstance(envelope, dict) and envelope.get("magic") == MAGIC \
+            and envelope.get("version") == VERSION_KEYS:
+        dek = dek_from_passphrase(envelope, passphrase)
+        return open_v2_with_dek(envelope, dek), _ring_from(envelope, dek)
+    return open_envelope(envelope, passphrase), None
+
+
+def read_envelope(path: str) -> Dict[str, Any]:
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            envelope = json.load(fh)
+    except FileNotFoundError:
+        raise VaultError(f"No vault at {path}.")
+    except OSError as exc:
+        raise VaultError(f"Could not read {path}: {exc}.")
+    except ValueError as exc:
+        raise VaultError(f"The vault file is damaged ({exc}).")
+    if not isinstance(envelope, dict) or envelope.get("magic") != MAGIC:
+        raise VaultError("That file is not an SSHDeck vault.")
+    return envelope
+
+
+def write_envelope(path: str, envelope: Dict[str, Any]) -> None:
+    """Atomic 0600 write (same rules as :func:`write_vault`)."""
+    tmp = path + ".tmp"
+    try:
+        directory = os.path.dirname(path)
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(envelope, fh, indent=2)
+        os.replace(tmp, path)
+    except OSError as exc:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise VaultError(f"Could not write {path}: {exc}.")
+
+
+def passkey_section(path: str) -> Optional[Dict[str, Any]]:
+    """The (non-secret) security-key section, readable before unlock."""
+    try:
+        env = read_envelope(path)
+    except VaultError:
+        return None
+    sec = env.get("passkeys") if env.get("version") == VERSION_KEYS else None
+    return sec if isinstance(sec, dict) else None

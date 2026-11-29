@@ -57,7 +57,8 @@ SECTION_DESCRIPTIONS = {
     "navigator": "Your sessions on the left, terminals on the right. "
                  "Double-click a session to open it in a new tab.",
     "sessions": "Saved connection profiles. Add, edit, connect — passwords and "
-                "passphrases are asked for at connect time, never stored.",
+                "passphrases are asked for at connect time, or kept behind your "
+                "security key if you choose.",
     "terminal": "An interactive shell over the current connection.",
     "sftp": "Browse local and remote files side by side; upload, download, "
             "make folders and delete.",
@@ -237,6 +238,11 @@ def build_app():
             would show an empty session list and invite the user to overwrite
             their own data.
             """
+            # Security key first when the PROFILE says so (setting stored in
+            # sessions.vault). Every absence/failure lands on the master
+            # password prompt below -- never a dead end.
+            if self._try_key_unlock():
+                return
             while not masterkey.is_unlocked():
                 entered = self._prompt_secret(
                     "Master password for this profile:", title="Unlock SSHDeck")
@@ -261,11 +267,87 @@ def build_app():
                 except SSHDeckError as exc:
                     self._show_error(str(exc))
                     continue
+                if not masterkey.passkeys_intact():
+                    messagebox.showwarning(
+                        "SSHDeck - security keys",
+                        "The list of security keys stored in your profile was "
+                        "changed outside SSHDeck, so key unlock is disabled.\n\n"
+                        "Open File > Security keys, remove the keys and register "
+                        "them again.", parent=self)
                 try:
                     self._nav_refresh()
                 except Exception:
                     pass
                 self.report_success("Profile unlocked.")
+
+        # ---- security keys (FIDO2; sshdeck.passkey / passkey_gui)
+        def _try_key_unlock(self):
+            """True when a registered security key opened the profile."""
+            try:
+                from . import passkey, passkey_gui
+                if not (masterkey.prefers_key()
+                        and passkey.status(require_device=False)[0]):
+                    return False
+                if passkey_gui.unlock_profile(self) != "key":
+                    return False          # fallback or cancel -> master password
+            except Exception:
+                return False              # the key path never blocks an unlock
+            try:
+                self._nav_refresh()
+            except Exception:
+                pass
+            self.report_success("Profile unlocked with your security key.")
+            return True
+
+        def _manage_keys(self):
+            from . import passkey_gui
+            if masterkey.is_configured() and not masterkey.is_unlocked():
+                self._show_error("Unlock the profile first.")
+                return
+            passkey_gui.ManageKeysDialog(self)
+
+        def _stored_secret(self, session, kind, target):
+            """A stored password/passphrase, released by a key touch.
+            Returns the secret, "" to type it instead, or None to cancel."""
+            try:
+                if not masterkey.has_secret(session.name, kind):
+                    return ""
+                from . import passkey_gui
+                got = passkey_gui.release_secret(self, session.name, kind, target)
+            except Exception:
+                return ""
+            if got is None:
+                return None
+            return got if isinstance(got, str) and got != "fallback" else ""
+
+        def _offer_store_secret(self, session, kind=None, value=None):
+            """After a typed secret proved right: offer to keep it behind
+            the security key (once per session per run)."""
+            if kind is None:
+                pending = getattr(self, "_pending_secret", None)
+                self._pending_secret = None
+                if not pending or pending[0] != session.name:
+                    return
+                _n, kind, value = pending
+            offered = self.__dict__.setdefault("_secret_offered", set())
+            try:
+                if (not value or (session.name, kind) in offered
+                        or not masterkey.can_store_secrets()
+                        or masterkey.has_secret(session.name, kind)):
+                    return
+                offered.add((session.name, kind))
+                what = "password" if kind == "password" else "key passphrase"
+                if messagebox.askyesno(
+                        "SSHDeck",
+                        f"Keep this {what} for {session.name} behind your "
+                        "security key?\n\nIt is stored encrypted so that only a "
+                        "key touch (plus the key's PIN) can release it - every "
+                        "connect asks for the key. Without the key you just type "
+                        "it as before.", parent=self):
+                    masterkey.store_secret(session.name, kind, value)
+                    self.report_success(f"Stored behind your security key.")
+            except Exception as exc:
+                self._show_error(str(exc))
 
         def _offer_master_password(self):
             """First run: state the trade plainly, then let the user choose."""
@@ -514,6 +596,9 @@ def build_app():
             filem.add_cascade(label="Connect recent", menu=self._recent_menu)
             self._fill_recent_menu()
             filem.add_separator()
+            filem.add_command(label="Security keys (YubiKey / FIDO2)…",
+                              command=self._manage_keys)
+            filem.add_separator()
             filem.add_command(label="Disconnect", command=self.disconnect)
             filem.add_command(label="Exit", command=self._on_close)
             bar.add_cascade(label="File", menu=filem)
@@ -667,12 +752,19 @@ def build_app():
             avoiding repeated work on one the user already unlocked.
             """
             password = passphrase = pkey = None
+            self._pending_secret = None
             if session.auth == "password":
-                password = self._prompt_secret(
-                    f"Password for {session.target()}:")
+                password = self._stored_secret(session, "password", session.target())
                 if password is None:
                     self._set_status("Ready")
                     return None
+                if not password:
+                    password = self._prompt_secret(
+                        f"Password for {session.target()}:")
+                    if password is None:
+                        self._set_status("Ready")
+                        return None
+                    self._pending_secret = (session.name, "password", password)
             key_path = identity.effective_key_path(session)
             if session.auth == "key" and key_path:
                 try:
@@ -680,6 +772,17 @@ def build_app():
                     # when this run already unlocked it.
                     pkey = identity.unlock(key_path)
                 except identity.PassphraseRequired:
+                    stored = self._stored_secret(
+                        session, "passphrase", os.path.basename(key_path))
+                    if stored is None:
+                        self._set_status("Ready")
+                        return None
+                    if stored:
+                        try:
+                            pkey = identity.unlock(key_path, stored)
+                            return password, stored, pkey
+                        except SSHDeckError:
+                            pass          # stale: fall back to typing it
                     passphrase = self._prompt_secret(
                         f"Passphrase for {os.path.basename(key_path)}:")
                     if passphrase is None:
@@ -690,6 +793,7 @@ def build_app():
                     except SSHDeckError as exc:
                         self._show_error(str(exc))
                         return None
+                    self._offer_store_secret(session, "passphrase", passphrase)
                 except SSHDeckError:
                     pkey = None      # unreadable/unsupported: let connect report
             return password, passphrase, pkey
@@ -712,6 +816,7 @@ def build_app():
             def ok(conn):
                 self._client = conn
                 self._session = session
+                self._offer_store_secret(session)
                 guiconfig.add_recent(session.name)
                 self._fill_recent_menu()
                 self._update_conn_label()
@@ -855,8 +960,9 @@ def build_app():
             field("Jump host", "jump")
             aura.Caption(form,
                          "Jump host is optional: user@bastion:22. Passwords and "
-                         "key passphrases are never saved — you'll be asked when "
-                         "connecting.").pack(anchor="w", pady=(2, 10))
+                         "key passphrases are asked for when connecting; with a "
+                         "security key registered you can keep them behind it "
+                         "(a key touch per connect).").pack(anchor="w", pady=(2, 10))
 
             actions = ctk.CTkFrame(form, fg_color="transparent")
             actions.pack(fill="x", pady=(4, 0))
@@ -1339,6 +1445,7 @@ def build_app():
 
             def ok(conn):
                 self._attach_terminal(tab_id, conn, session)
+                self._offer_store_secret(session)
 
             def failed():
                 self._tabs.set_state(tab_id, navigator.FAILED)
@@ -1798,6 +1905,7 @@ def build_app():
                 self._client = conn
                 self._session = session
                 self._update_conn_label()
+                self._offer_store_secret(session)
                 self._sftp_open()
 
             self._bg(work, ok, busy=f"Connecting to {session.host}…")
