@@ -85,10 +85,11 @@ REDRAW_MS = 16                     # ~60fps ceiling on repaints
 
 
 class SelectionBuffer:
-    """SSHDeck's own copy-on-select buffer, shared by every terminal view.
+    """The last text selected in any terminal view.
 
-    Kept apart from the system clipboard on purpose: highlighting text in a
-    session should not hand it to every other program on the desktop.
+    Copy-on-select puts the selection on the system clipboard; this copy only
+    lets the menu's Copy entries still work after output repainted the
+    highlight away.  Pasting always reads the system clipboard.
     """
 
     text: str = ""
@@ -170,8 +171,10 @@ class TerminalView(tk.Frame):
                             spacing1=0, spacing2=0, spacing3=0,
                             state="disabled", cursor="xterm",
                             selectbackground="#3465a4", selectforeground="#ffffff",
-                            # Do not offer the selection as the X11 PRIMARY
-                            # selection: copy-on-select stays inside SSHDeck.
+                            # Not exported as the X11 PRIMARY selection: Tk
+                            # would hand out the drawn rows with a line break
+                            # at every wrap.  Copy-on-select puts the joined
+                            # text on the CLIPBOARD instead (_copy_selection).
                             exportselection=False)
         self.scroll = tk.Scrollbar(self, orient="vertical",
                                    command=self._scrollbar)
@@ -184,9 +187,9 @@ class TerminalView(tk.Frame):
         # Button-3 on X11 / Button-2 on some setups: paste into the shell.
         self.text.bind("<Button-3>", self._paste)
         self.text.bind("<Button-2>", self._paste)
-        # Plain right-click pastes, so the menu (Copy to the system
-        # clipboard, Copy as single line, Paste from the system clipboard)
-        # sits on Shift/Ctrl + right-click and the keyboard menu keys.
+        # Plain right-click pastes the system clipboard, so the menu (Copy,
+        # Copy as single line, Paste) sits on Shift/Ctrl + right-click and
+        # the keyboard menu keys.
         for seq in ("<Shift-Button-3>", "<Control-Button-3>",
                     "<Shift-Button-2>", "<Control-Button-2>"):
             self.text.bind(seq, self._context_menu)
@@ -540,10 +543,15 @@ class TerminalView(tk.Frame):
         return join_rows(pieces, flags)
 
     def _copy_selection(self, _event=None) -> None:
-        """Copy on select into SSHDeck's own buffer (not the system one)."""
+        """Copy on select: the selection goes to the system clipboard.
+
+        Wrapped rows are joined (selected_text), so a long line such as an
+        authorized_keys entry arrives in other programs as one line.
+        """
         selected = self.selected_text()
         if selected:
             SelectionBuffer.set(selected)
+            self._set_clipboard(selected)
 
     def _set_clipboard(self, text: str) -> bool:
         if not text:
@@ -579,16 +587,8 @@ class TerminalView(tk.Frame):
             pass
 
     def _paste(self, _event=None) -> str:
-        """Right/middle-click: paste SSHDeck's own selection buffer.
-
-        Falls back to the system clipboard only while nothing has been
-        selected in SSHDeck yet, so a first right-click still pastes what was
-        copied elsewhere.
-        """
-        data = SelectionBuffer.get()
-        if not data:
-            data = self._clipboard_text()
-        self._send_paste(data)
+        """Right/middle-click: paste the system clipboard into the shell."""
+        self._send_paste(self._clipboard_text())
         return "break"
 
     def paste_clipboard(self) -> None:
@@ -605,25 +605,20 @@ class TerminalView(tk.Frame):
         """The terminal's menu, built once, entries enabled to suit."""
         if self._menu is None:
             menu = tk.Menu(self, tearoff=0)
-            menu.add_command(label="Copy to system clipboard",
+            menu.add_command(label="Copy",
                              accelerator="Ctrl+Shift+C",
                              command=self.copy_to_clipboard)
             menu.add_command(label="Copy as single line",
                              command=self.copy_single_line)
             menu.add_separator()
-            menu.add_command(label="Paste from system clipboard",
-                             accelerator="Ctrl+Shift+V",
+            menu.add_command(label="Paste",
+                             accelerator="Ctrl+Shift+V  /  Right-click",
                              command=self.paste_clipboard)
-            menu.add_command(label="Paste SSHDeck selection",
-                             accelerator="Right-click",
-                             command=self._paste)
             self._menu = menu
         has_text = bool(self.selected_text() or SelectionBuffer.get())
         state = "normal" if has_text else "disabled"
         self._menu.entryconfigure(0, state=state)
         self._menu.entryconfigure(1, state=state)
-        self._menu.entryconfigure(
-            4, state="normal" if SelectionBuffer.get() else "disabled")
         return self._menu
 
     def _context_menu(self, event=None) -> str:

@@ -1,11 +1,12 @@
 r"""Copy and paste in the terminal widget (needs a display; runs under xvfb).
 
-Two separate paths, by owner requirement (1.4.7):
+Owner requirement (1.4.8, reverting 1.4.7's SSHDeck-only buffer):
 
-* select -> SSHDeck's own buffer; right/middle-click pastes that buffer.
-  Nothing reaches the system CLIPBOARD or the X11 PRIMARY selection.
+* select -> the system CLIPBOARD (wrapped rows joined into one line);
+  right/middle-click pastes the system clipboard.
 * explicit Copy (Ctrl+Shift+C, Ctrl+Insert, menu) -> system clipboard;
   explicit Paste (Ctrl+Shift+V, Shift+Insert, menu) <- system clipboard.
+* the widget does not export PRIMARY (Tk would give out the raw rows).
 """
 
 from __future__ import annotations
@@ -91,13 +92,13 @@ def test_selection_spanning_lines_keeps_real_newlines(root):
     assert v.selected_text() == KEY + "\nshort line"
 
 
-def test_select_goes_to_the_internal_buffer_not_the_system_clipboard(root):
+def test_select_copies_to_the_system_clipboard_as_one_line(root):
     v, _ = make_view(root)
     show_key(v)
     select_key_rows(v)
     v._copy_selection()
-    assert SelectionBuffer.get() == KEY
-    assert root.clipboard_get() == "SYSTEM-CLIP"
+    assert root.clipboard_get() == KEY
+    assert "\n" not in root.clipboard_get()
 
 
 def test_select_event_fires_copy_on_select(root):
@@ -105,23 +106,28 @@ def test_select_event_fires_copy_on_select(root):
     show_key(v)
     select_key_rows(v)           # tag_add raises <<Selection>>
     root.update()
-    assert SelectionBuffer.get() == KEY
+    assert root.clipboard_get() == KEY
 
 
-def test_right_click_pastes_the_internal_buffer(root):
+def test_right_click_pastes_the_system_clipboard(root):
     v, sent = make_view(root)
-    SelectionBuffer.set("from-sshdeck")
-    v._paste()
-    assert sent == ["from-sshdeck"]
-
-
-def test_right_click_falls_back_to_the_clipboard_while_buffer_is_empty(root):
-    v, sent = make_view(root)
+    SelectionBuffer.set("older-sshdeck-selection")
     v._paste()
     assert sent == ["SYSTEM-CLIP"]
 
 
-def test_internal_buffer_is_shared_between_terminals(root):
+def test_right_click_pastes_text_copied_in_another_program_after_a_select(root):
+    v, sent = make_view(root)
+    show_key(v)
+    select_key_rows(v)
+    v._copy_selection()
+    root.clipboard_clear()
+    root.clipboard_append("copied-elsewhere")   # e.g. a browser, later
+    v._paste()
+    assert sent == ["copied-elsewhere"]
+
+
+def test_select_in_one_terminal_pastes_in_another(root):
     a, _ = make_view(root)
     b, sent_b = make_view(root)
     show_key(a)
@@ -194,14 +200,13 @@ def test_copied_key_has_no_line_break_for_any_clipboard(root):
 def test_context_menu_has_the_new_labels_and_states(root):
     v, _ = make_view(root)
     menu = v.context_menu()
-    labels = [menu.entrycget(i, "label") for i in (0, 1, 3, 4)]
-    assert labels == ["Copy to system clipboard", "Copy as single line",
-                      "Paste from system clipboard", "Paste SSHDeck selection"]
+    labels = [menu.entrycget(i, "label") for i in (0, 1, 3)]
+    assert labels == ["Copy", "Copy as single line", "Paste"]
+    assert menu.index("end") == 3
     assert menu.entrycget(0, "state") == "disabled"     # nothing to copy yet
     SelectionBuffer.set("x")
     menu = v.context_menu()
     assert menu.entrycget(0, "state") == "normal"
-    assert menu.entrycget(4, "state") == "normal"
 
 
 def test_shift_right_click_is_bound_to_the_menu_not_paste(root):
