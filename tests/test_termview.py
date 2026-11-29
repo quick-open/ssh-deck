@@ -114,6 +114,8 @@ def view():
         _pytest.skip("no usable display")
     root.withdraw()
     sent = []
+    from sshdeck.termview import SelectionBuffer
+    SelectionBuffer.clear()
     v = _TV(root, on_input=sent.append)
     v.pack()
     v.feed("root@host:~# ")
@@ -134,7 +136,7 @@ def test_paste_repaints_even_with_a_selection_left_over(view):
     root.clipboard_clear()
     root.clipboard_append("ls -la")
     root.update()
-    v._paste()
+    v.paste_clipboard()            # explicit Paste: the system clipboard
     v.feed("ls -la")
     _settle(root)
     assert sent == ["ls -la"]

@@ -9,10 +9,19 @@ What it does beyond drawing characters:
 * **Styles become tags.**  Each distinct colour/attribute combination gets one
   Tk tag, created on demand and reused, so a screen full of ``ls`` colour does
   not create thousands of tags.
-* **Copy on select, right-click paste.**  Selecting text puts it on the
-  clipboard immediately and a right-click sends the clipboard to the shell --
-  the behaviour terminal users have muscle memory for, and the reason
-  Ctrl+C/Ctrl+V cannot be used here (Ctrl+C must reach the remote program).
+* **Copy on select, right-click paste -- inside SSHDeck only.**  Selecting
+  text copies it at once and a right-click (or middle-click) pastes it into
+  the shell, the behaviour terminal users have muscle memory for.  That
+  selection goes to an SSHDeck-internal buffer shared by all SSHDeck
+  terminals, never to the system clipboard or the X11 PRIMARY selection, so
+  whatever is highlighted in a session does not leak into other programs.
+  The system clipboard is only written by an explicit Copy (Ctrl+Shift+C,
+  Ctrl+Insert, or the context menu) and only read by an explicit Paste
+  (Ctrl+Shift+V, Shift+Insert, or the context menu).  Ctrl+C itself must
+  reach the remote program, which is why it is not Copy here.
+* **Copy follows lines, not rows.**  Rows the remote output soft-wrapped at
+  the margin are joined back into one line (see :func:`sshdeck.screen.join_rows`),
+  so a long ``authorized_keys`` entry copied out of ``vi`` pastes as one line.
 * **Redraw is coalesced.**  Output arrives in small bursts; repainting per
   chunk makes a busy screen crawl. Repaints are scheduled on the Tk loop and
   collapsed, so a flood costs one redraw per frame rather than one per read.
@@ -27,7 +36,7 @@ import tkinter.font as tkfont
 from typing import Callable, Optional
 
 from .ansi import DEFAULT_BG, DEFAULT_FG, Style
-from .screen import Screen
+from .screen import Screen, join_rows
 
 if sys.platform == "win32":
     MONO_FAMILY = "Consolas"          # ships with every Windows since Vista
@@ -75,6 +84,53 @@ MAX_DEFER_SECONDS = 5.0
 REDRAW_MS = 16                     # ~60fps ceiling on repaints
 
 
+class SelectionBuffer:
+    """SSHDeck's own copy-on-select buffer, shared by every terminal view.
+
+    Kept apart from the system clipboard on purpose: highlighting text in a
+    session should not hand it to every other program on the desktop.
+    """
+
+    text: str = ""
+
+    @classmethod
+    def set(cls, text: str) -> None:
+        cls.text = text or ""
+
+    @classmethod
+    def get(cls) -> str:
+        return cls.text
+
+    @classmethod
+    def clear(cls) -> None:
+        cls.text = ""
+
+
+def single_line(text: str) -> str:
+    """*text* with its line breaks removed, for "Copy as single line".
+
+    Whitespace around each break goes too, so a key or token that some
+    program hard-broke across lines (with indentation or trailing blanks)
+    comes back in one piece.  Spaces inside a line are left alone.
+    """
+    parts = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    if len(parts) == 1:
+        return text
+    out = [parts[0].rstrip()]
+    out += [p.strip() for p in parts[1:-1]]
+    out.append(parts[-1].lstrip())
+    return "".join(out)
+
+
+def paste_payload(data: str) -> str:
+    """Clipboard text as the bytes a terminal sends for it.
+
+    Line ends become CR, as xterm does: Enter is CR on the wire, and a
+    Windows clipboard's CR LF must not arrive as two line breaks.
+    """
+    return data.replace("\r\n", "\r").replace("\n", "\r")
+
+
 class TerminalView(tk.Frame):
     """A read-mostly terminal display bound to one :class:`Screen`."""
 
@@ -98,6 +154,7 @@ class TerminalView(tk.Frame):
         self._redraw_job = None
         self._last_title = ""
         self._history_lines = 0        # scrollback lines drawn above the grid
+        self._drawn_wrapped: list = []  # soft-wrap flag per drawn line
         # Follow output (keep the live grid in view) unless the user has
         # deliberately scrolled back into history. Guessing this from the
         # scroll position after the fact was unreliable: a resize or font
@@ -112,7 +169,10 @@ class TerminalView(tk.Frame):
                             highlightthickness=0, padx=PAD_X, pady=PAD_Y,
                             spacing1=0, spacing2=0, spacing3=0,
                             state="disabled", cursor="xterm",
-                            selectbackground="#3465a4", selectforeground="#ffffff")
+                            selectbackground="#3465a4", selectforeground="#ffffff",
+                            # Do not offer the selection as the X11 PRIMARY
+                            # selection: copy-on-select stays inside SSHDeck.
+                            exportselection=False)
         self.scroll = tk.Scrollbar(self, orient="vertical",
                                    command=self._scrollbar)
         self.text.configure(yscrollcommand=self.scroll.set)
@@ -124,6 +184,13 @@ class TerminalView(tk.Frame):
         # Button-3 on X11 / Button-2 on some setups: paste into the shell.
         self.text.bind("<Button-3>", self._paste)
         self.text.bind("<Button-2>", self._paste)
+        # Plain right-click pastes, so the menu (Copy to the system
+        # clipboard, Copy as single line, Paste from the system clipboard)
+        # sits on Shift/Ctrl + right-click and the keyboard menu keys.
+        for seq in ("<Shift-Button-3>", "<Control-Button-3>",
+                    "<Shift-Button-2>", "<Control-Button-2>"):
+            self.text.bind(seq, self._context_menu)
+        self._menu: Optional[tk.Menu] = None
         self.text.bind("<Button-1>", lambda e: self.text.focus_set(), add="+")
         # Without this the grid stays at its initial 80x24 no matter how big
         # the window gets, so a maximised window shows a narrow column of text
@@ -209,6 +276,7 @@ class TerminalView(tk.Frame):
         self._redraw_pending = False
         try:
             rows = self.render_rows()
+            self._drawn_wrapped = self.render_wrapped()
             history = len(rows) - self.screen.rows
             widget.configure(state="normal")
             widget.delete("1.0", "end")
@@ -250,6 +318,12 @@ class TerminalView(tk.Frame):
         if self.screen.in_alt_screen:
             return self.screen.display_rows()
         return self.screen.all_rows()
+
+    def render_wrapped(self):
+        """Soft-wrap flags matching :meth:`render_rows`, line for line."""
+        if self.screen.in_alt_screen:
+            return self.screen.display_wrapped()
+        return self.screen.all_wrapped()
 
     def _pin_to_grid(self, widget, history: int) -> None:
         """Scroll so the grid's first row is the widget's first visible line.
@@ -314,7 +388,36 @@ class TerminalView(tk.Frame):
         if self._redraw_pending:
             self._schedule_redraw()
 
+    #: Explicit clipboard shortcuts, checked before keys go to the shell.
+    #: Ctrl+Shift+C/V rather than Ctrl+C/V: those belong to the remote side.
+    @staticmethod
+    def _shortcut(event) -> Optional[str]:
+        keysym, state = event.keysym, event.state
+        ctrl, shift = bool(state & 0x4), bool(state & 0x1)
+        if ctrl and shift and keysym in ("C", "c"):
+            return "copy"
+        if ctrl and shift and keysym in ("V", "v"):
+            return "paste"
+        if keysym in ("Insert", "KP_Insert"):
+            if ctrl and not shift:
+                return "copy"
+            if shift and not ctrl:
+                return "paste"
+        if keysym in ("Menu", "App") or (shift and keysym == "F10"):
+            return "menu"
+        return None
+
     def _on_key(self, event) -> str:
+        action = self._shortcut(event)
+        if action == "copy":
+            self.copy_to_clipboard()
+            return "break"
+        if action == "paste":
+            self.paste_clipboard()
+            return "break"
+        if action == "menu":
+            self._context_menu(None)
+            return "break"
         if self._on_input is None:
             return "break"
         data = self._encode(event)
@@ -412,32 +515,135 @@ class TerminalView(tk.Frame):
         if self._redraw_pending:
             self._redraw()
 
-    def _copy_selection(self, _event=None) -> None:
-        """Copy on select -- no Ctrl+C, which the shell needs for SIGINT."""
+    def selected_text(self) -> str:
+        """The selection as text, soft-wrapped rows joined into one line.
+
+        Read from what is drawn (the widget), with the wrap flags captured at
+        the same repaint, so output that arrived while the selection was held
+        cannot shift the rows under it.
+        """
         try:
-            selected = self.text.get("sel.first", "sel.last")
+            first = self.text.index("sel.first")
+            last = self.text.index("sel.last")
         except tk.TclError:
-            return
-        if not selected:
-            return
+            return ""
+        l1, c1 = (int(x) for x in first.split("."))
+        l2, c2 = (int(x) for x in last.split("."))
+        pieces = []
+        for line in range(l1, l2 + 1):
+            start = f"{line}.{c1}" if line == l1 else f"{line}.0"
+            end = f"{line}.{c2}" if line == l2 else f"{line}.end"
+            pieces.append(self.text.get(start, end))
+        flags = [bool(self._drawn_wrapped[line - 1])
+                 if 0 <= line - 1 < len(self._drawn_wrapped) else False
+                 for line in range(l1, l2 + 1)]
+        return join_rows(pieces, flags)
+
+    def _copy_selection(self, _event=None) -> None:
+        """Copy on select into SSHDeck's own buffer (not the system one)."""
+        selected = self.selected_text()
+        if selected:
+            SelectionBuffer.set(selected)
+
+    def _set_clipboard(self, text: str) -> bool:
+        if not text:
+            return False
         try:
             self.clipboard_clear()
-            self.clipboard_append(selected)
+            self.clipboard_append(text)
         except tk.TclError:
+            return False
+        return True
+
+    def copy_to_clipboard(self, single: bool = False) -> bool:
+        """Explicit Copy: the selection to the system clipboard.
+
+        With nothing selected, the last SSHDeck selection is used, so the
+        menu still works after output repainted the highlight away.
+        """
+        text = self.selected_text() or SelectionBuffer.get()
+        if single:
+            text = single_line(text)
+        return self._set_clipboard(text)
+
+    def copy_single_line(self) -> bool:
+        return self.copy_to_clipboard(single=True)
+
+    def _send_paste(self, data: str) -> None:
+        if not data or self._on_input is None:
+            return
+        self._clear_selection()
+        try:
+            self._on_input(paste_payload(data))
+        except Exception:
             pass
 
     def _paste(self, _event=None) -> str:
-        if self._on_input is None:
-            return "break"
+        """Right/middle-click: paste SSHDeck's own selection buffer.
+
+        Falls back to the system clipboard only while nothing has been
+        selected in SSHDeck yet, so a first right-click still pastes what was
+        copied elsewhere.
+        """
+        data = SelectionBuffer.get()
+        if not data:
+            data = self._clipboard_text()
+        self._send_paste(data)
+        return "break"
+
+    def paste_clipboard(self) -> None:
+        """Explicit Paste: the system clipboard into the shell."""
+        self._send_paste(self._clipboard_text())
+
+    def _clipboard_text(self) -> str:
         try:
-            data = self.clipboard_get()
+            return self.clipboard_get()
         except tk.TclError:
-            return "break"
-        if data:
-            self._clear_selection()
+            return ""
+
+    def context_menu(self) -> tk.Menu:
+        """The terminal's menu, built once, entries enabled to suit."""
+        if self._menu is None:
+            menu = tk.Menu(self, tearoff=0)
+            menu.add_command(label="Copy to system clipboard",
+                             accelerator="Ctrl+Shift+C",
+                             command=self.copy_to_clipboard)
+            menu.add_command(label="Copy as single line",
+                             command=self.copy_single_line)
+            menu.add_separator()
+            menu.add_command(label="Paste from system clipboard",
+                             accelerator="Ctrl+Shift+V",
+                             command=self.paste_clipboard)
+            menu.add_command(label="Paste SSHDeck selection",
+                             accelerator="Right-click",
+                             command=self._paste)
+            self._menu = menu
+        has_text = bool(self.selected_text() or SelectionBuffer.get())
+        state = "normal" if has_text else "disabled"
+        self._menu.entryconfigure(0, state=state)
+        self._menu.entryconfigure(1, state=state)
+        self._menu.entryconfigure(
+            4, state="normal" if SelectionBuffer.get() else "disabled")
+        return self._menu
+
+    def _context_menu(self, event=None) -> str:
+        """Shift/Ctrl + right-click, or the Menu key: pop the menu up."""
+        menu = None
+        try:
+            menu = self.context_menu()
+            if event is not None:
+                x, y = event.x_root, event.y_root
+            else:
+                x = self.text.winfo_rootx() + 20
+                y = self.text.winfo_rooty() + 20
+            menu.tk_popup(x, y)
+        except tk.TclError:
+            pass
+        finally:
             try:
-                self._on_input(data)
-            except Exception:
+                if menu is not None:
+                    menu.grab_release()
+            except tk.TclError:
                 pass
         return "break"
 
