@@ -403,6 +403,11 @@ class Fido2Authenticator(Authenticator):
                               "such as a YubiKey 5 is needed.")
         return client, False
 
+    def _hints(self):
+        """2.x: steer the Windows dialog to roaming security keys (Windows
+        Hello has no hmac-secret). 1.x options have no 'hints' field."""
+        return {"hints": ["security-key"]} if self.api >= 2 else {}
+
     @staticmethod
     def _webauthn():
         from fido2 import webauthn as w
@@ -434,7 +439,7 @@ class Fido2Authenticator(Authenticator):
                 resident_key=w.ResidentKeyRequirement.DISCOURAGED,
                 require_resident_key=False, user_verification=uvreq),
             attestation=w.AttestationConveyancePreference.NONE,
-            extensions=ext)
+            extensions=ext, **self._hints())
         try:
             result = client.make_credential(options, event=self._event)
         except PasskeyError:
@@ -472,7 +477,7 @@ class Fido2Authenticator(Authenticator):
                 w.PublicKeyCredentialDescriptor(
                     type=w.PublicKeyCredentialType.PUBLIC_KEY, id=c)
                 for c in cred_ids],
-            user_verification=uvreq, extensions=ext)
+            user_verification=uvreq, extensions=ext, **self._hints())
         try:
             sel = client.get_assertion(options, event=self._event)
             resp = sel.get_response(0)
