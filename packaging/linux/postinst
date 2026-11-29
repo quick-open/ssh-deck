@@ -1,0 +1,6 @@
+# 1.4.7: reload SSHDeck's Quick OS AppArmor profile so the security-key
+# rule shipped in /etc/apparmor.d/quickos.d/ssh-deck/ takes effect now.
+if [ "$1" = "configure" ] && [ -f /etc/apparmor.d/quickopen.ssh-deck ] \
+   && [ -d /sys/kernel/security/apparmor ] && command -v apparmor_parser >/dev/null 2>&1; then
+  apparmor_parser -r -T -W /etc/apparmor.d/quickopen.ssh-deck 2>/dev/null || true
+fi

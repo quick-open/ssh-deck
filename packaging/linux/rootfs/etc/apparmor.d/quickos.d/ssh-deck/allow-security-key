@@ -1,0 +1,6 @@
+# Shipped by quickopen-ssh-deck (1.4.7+): lets SSHDeck find and talk
+# to a FIDO2 security key (YubiKey or similar) under Quick OS's enforcing
+# AppArmor profile. python-fido2 lists /dev/hidraw* and opens the key's node.
+# Quick App Permissions only writes deny-* files in this folder.
+/dev/ r,
+/dev/hidraw* rw,
