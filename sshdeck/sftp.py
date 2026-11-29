@@ -32,6 +32,76 @@ class Entry:
         return f"Entry({self.name!r}, {kind}, {self.size})"
 
 
+#: Sort keys understood by :func:`sort_entries`.
+SORT_KEYS = ("name", "size", "mtime", "type")
+
+
+def entry_type(entry):
+    """The "type" column: ``folder`` for directories, else the lower-case
+    extension (``""`` when the name has none, dot-files included)."""
+    if entry.is_dir:
+        return "folder"
+    stem, ext = os.path.splitext(entry.name)
+    return ext[1:].lower() if stem and ext else ""
+
+
+def sort_entries(entries, key="name", descending=False, dirs_first=True):
+    """Return *entries* sorted for display.
+
+    *key* is one of :data:`SORT_KEYS`.  Ties always fall back to the
+    case-insensitive name (ascending), so equal sizes or dates keep a stable,
+    predictable order whichever direction is chosen.  With *dirs_first*,
+    directories stay above files in both directions -- what file managers do,
+    and what keeps ``..``-style navigation at the top.
+    """
+    if key not in SORT_KEYS:
+        key = "name"
+    items = list(entries)
+    # Stable sorts compose: name order first, then the primary key on top.
+    items.sort(key=lambda e: (e.name.lower(), e.name))
+    if key == "name":
+        if descending:
+            items.reverse()
+    else:
+        if key == "size":
+            primary = lambda e: (e.size or 0)          # noqa: E731
+        elif key == "mtime":
+            primary = lambda e: (e.mtime or 0)         # noqa: E731
+        else:
+            primary = lambda e: entry_type(e)          # noqa: E731
+        items.sort(key=primary, reverse=bool(descending))
+    if dirs_first:
+        items.sort(key=lambda e: not e.is_dir)        # stable: keeps the above
+    return items
+
+
+def local_listdir(path):
+    """List a local directory as :class:`Entry` objects (unsorted).
+
+    Mirrors :meth:`SFTP.listdir` so both panes sort with the same code.  An
+    entry whose stat fails (a dangling link, a permission problem) is still
+    listed, with size and date unknown, rather than hiding it.
+    """
+    try:
+        it = os.scandir(path)
+    except OSError as exc:
+        raise SSHDeckError(f"could not list {path}: {exc.strerror or exc}")
+    out = []
+    with it:
+        for d in it:
+            try:
+                is_dir = d.is_dir()
+            except OSError:
+                is_dir = False
+            try:
+                st = d.stat()
+                size = 0 if is_dir else st.st_size
+                out.append(Entry(d.name, is_dir, size, st.st_mode, st.st_mtime))
+            except OSError:
+                out.append(Entry(d.name, is_dir, 0, 0, 0))
+    return out
+
+
 def open_sftp(client):
     """Open an SFTP channel on a connected client and return an :class:`SFTP`."""
     if client is None:

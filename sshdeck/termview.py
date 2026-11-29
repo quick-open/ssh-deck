@@ -20,6 +20,7 @@ What it does beyond drawing characters:
 
 from __future__ import annotations
 
+import sys
 import time
 import tkinter as tk
 import tkinter.font as tkfont
@@ -28,7 +29,46 @@ from typing import Callable, Optional
 from .ansi import DEFAULT_BG, DEFAULT_FG, Style
 from .screen import Screen
 
-DEFAULT_FONT = ("DejaVu Sans Mono", 11)
+if sys.platform == "win32":
+    MONO_FAMILY = "Consolas"          # ships with every Windows since Vista
+elif sys.platform == "darwin":
+    MONO_FAMILY = "Menlo"
+else:
+    MONO_FAMILY = "DejaVu Sans Mono"
+#: Point sizes behind the Small / Medium / Large text-size preference.
+FONT_SIZES = {"small": 9, "medium": 11, "large": 14}
+DEFAULT_FONT = (MONO_FAMILY, FONT_SIZES["medium"])
+#: Inner padding of the text area, in pixels (part of the fit arithmetic).
+PAD_X = 6
+PAD_Y = 4
+MIN_ROWS = 2
+MIN_COLS = 10
+
+
+def terminal_font(size_name: str = "medium"):
+    """The terminal font tuple for a Small/Medium/Large preset name."""
+    return (MONO_FAMILY, FONT_SIZES.get(size_name, FONT_SIZES["medium"]))
+
+
+def compute_grid(width: int, height: int, char_w: int, line_h: int,
+                 pad_x: int = PAD_X, pad_y: int = PAD_Y, border: int = 0):
+    """How many whole character cells fit in a *width* x *height* widget.
+
+    Returns ``(rows, cols)`` or ``None`` while the widget is not laid out.
+    Everything that eats into the drawable area is subtracted -- the inner
+    padding on both sides and the border/highlight ring on both sides --
+    because over-counting by even one row is what pushed the bottom line of
+    ``vi``/``less``/``top`` out of view and forced a scroll to see it.
+    """
+    if width <= 1 or height <= 1:
+        return None
+    char_w = max(1, int(char_w))
+    line_h = max(1, int(line_h))
+    inner_w = width - 2 * (pad_x + border)
+    inner_h = height - 2 * (pad_y + border)
+    cols = max(MIN_COLS, inner_w // char_w)
+    rows = max(MIN_ROWS, inner_h // line_h)
+    return int(rows), int(cols)
 CURSOR_TAG = "term_cursor"
 #: Longest a selection may hold back a repaint before output wins.
 MAX_DEFER_SECONDS = 5.0
@@ -57,15 +97,24 @@ class TerminalView(tk.Frame):
         self._tags: set = set()
         self._redraw_job = None
         self._last_title = ""
+        self._history_lines = 0        # scrollback lines drawn above the grid
+        # Follow output (keep the live grid in view) unless the user has
+        # deliberately scrolled back into history. Guessing this from the
+        # scroll position after the fact was unreliable: a resize or font
+        # change moves the position, after which the view stopped following
+        # and the bottom of vi/less/top was off screen until scrolled to.
+        self.follow = True
 
-        self.text = tk.Text(self, wrap="none", font=font, relief="flat",
+        self._font = tkfont.Font(font=font)
+        self.text = tk.Text(self, wrap="none", font=self._font, relief="flat",
                             background=DEFAULT_BG, foreground=DEFAULT_FG,
-                            insertbackground=DEFAULT_FG,
-                            highlightthickness=0, padx=6, pady=4,
+                            insertbackground=DEFAULT_FG, borderwidth=0,
+                            highlightthickness=0, padx=PAD_X, pady=PAD_Y,
+                            spacing1=0, spacing2=0, spacing3=0,
                             state="disabled", cursor="xterm",
                             selectbackground="#3465a4", selectforeground="#ffffff")
         self.scroll = tk.Scrollbar(self, orient="vertical",
-                                   command=self.text.yview)
+                                   command=self._scrollbar)
         self.text.configure(yscrollcommand=self.scroll.set)
         self.scroll.pack(side="right", fill="y")
         self.text.pack(side="left", fill="both", expand=True)
@@ -80,6 +129,9 @@ class TerminalView(tk.Frame):
         # the window gets, so a maximised window shows a narrow column of text
         # and full-screen programs wrap in the wrong place.
         self.text.bind("<Configure>", self._on_configure)
+        # Wheel scrolling: Windows/macOS send <MouseWheel>, X11 Button-4/5.
+        for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            self.text.bind(seq, self._after_user_scroll, add="+")
 
     # -- output ------------------------------------------------------------ #
     def feed(self, data: str) -> None:
@@ -156,10 +208,11 @@ class TerminalView(tk.Frame):
             return
         self._redraw_pending = False
         try:
-            at_bottom = widget.yview()[1] >= 0.999
+            rows = self.render_rows()
+            history = len(rows) - self.screen.rows
             widget.configure(state="normal")
             widget.delete("1.0", "end")
-            for row in self.screen.all_rows():
+            for index, row in enumerate(rows):
                 # Coalesce equal-styled runs; one insert per run, not per cell.
                 start = 0
                 while start < len(row):
@@ -173,13 +226,76 @@ class TerminalView(tk.Frame):
                     else:
                         widget.insert("end", chunk)
                     start = end
-                widget.insert("end", "\n")
+                # No newline after the last row: Tk already ends the buffer
+                # with one, and an extra one is a blank line under the grid
+                # that "see(end)" scrolls into view -- pushing the top row
+                # off and hiding the bottom of every full-screen program.
+                if index < len(rows) - 1:
+                    widget.insert("end", "\n")
+            self._history_lines = history
             self._draw_cursor(widget)
             widget.configure(state="disabled")
-            if at_bottom:
-                widget.see("end")
+            if self.follow or self.screen.in_alt_screen:
+                self._pin_to_grid(widget, history)
         except tk.TclError:
             pass       # widget went away mid-redraw (tab closed)
+
+    def render_rows(self):
+        """The rows the widget shows: history + grid, or just the grid.
+
+        The alternate screen (vi, less, top) has no history by definition, so
+        none is drawn above it; otherwise main-buffer scrollback sat above the
+        program's grid and the view could land part-way through it.
+        """
+        if self.screen.in_alt_screen:
+            return self.screen.display_rows()
+        return self.screen.all_rows()
+
+    def _pin_to_grid(self, widget, history: int) -> None:
+        """Scroll so the grid's first row is the widget's first visible line.
+
+        The grid is sized to the visible area, so with its top row at the top
+        every row -- including the last one, where vi's command line and
+        less's prompt live -- is on screen without scrolling.
+        """
+        widget.yview(f"{history + 1}.0")
+
+    def _scrollbar(self, *args) -> None:
+        self.text.yview(*args)
+        self._after_user_scroll()
+
+    def _after_user_scroll(self, _event=None) -> None:
+        """Stop following while history is being read; resume at the bottom."""
+        def check():
+            try:
+                self.follow = self.text.yview()[1] >= 0.999
+            except tk.TclError:
+                pass
+        try:
+            self.after_idle(check)
+        except tk.TclError:
+            pass
+
+    def scroll_to_live(self) -> None:
+        """Jump back to the live grid and follow output again."""
+        self.follow = True
+        try:
+            self._pin_to_grid(self.text, self._history_lines)
+        except tk.TclError:
+            pass
+
+    def set_font(self, font) -> None:
+        """Change the terminal font, then refit the grid and the remote pty."""
+        try:
+            self._font.configure(**tkfont.Font(font=font).actual())
+            self.text.configure(font=self._font)
+        except tk.TclError:
+            return
+        self._last_grid = None           # force a refit even at equal size
+        try:
+            self.after_idle(self.fit)
+        except tk.TclError:
+            pass
 
     # -- input -------------------------------------------------------------- #
     def _clear_selection(self) -> None:
@@ -204,6 +320,8 @@ class TerminalView(tk.Frame):
         data = self._encode(event)
         if data:
             self._clear_selection()
+            if not self.follow:
+                self.scroll_to_live()
             try:
                 self._on_input(data)
             except Exception:
@@ -257,7 +375,7 @@ class TerminalView(tk.Frame):
             return
         # Scrollback is rendered above the grid, so the cursor's screen row is
         # offset by however many lines of history precede it.
-        line = len(screen.scrollback) + screen.row + 1
+        line = getattr(self, "_history_lines", 0) + screen.row + 1
         col = min(screen.col, max(0, screen.cols - 1))
         start = f"{line}.{col}"
         try:
@@ -343,24 +461,45 @@ class TerminalView(tk.Frame):
 
     def grid_size(self):
         """The character grid the widget can currently show, as (rows, cols)."""
-        fnt = tkfont.Font(font=self.text.cget("font"))
-        cw = max(1, fnt.measure("M"))
-        ch = max(1, fnt.metrics("linespace"))
-        width = self.text.winfo_width()
-        height = self.text.winfo_height()
-        if width <= 1 or height <= 1:        # not laid out yet
-            return None
-        pad = 2 * 6
-        cols = max(20, (width - pad) // cw)
-        rows = max(5, (height - 2 * 4) // ch)
-        return rows, cols
+        fnt = self._font
+        return compute_grid(self.text.winfo_width(), self.text.winfo_height(),
+                            fnt.measure("M"), fnt.metrics("linespace"),
+                            PAD_X, PAD_Y, self._border())
+
+    def _border(self) -> int:
+        try:
+            return (int(float(self.text.cget("borderwidth")))
+                    + int(float(self.text.cget("highlightthickness"))))
+        except (tk.TclError, ValueError):
+            return 0
+
+    def _absorb_slack(self, rows: int) -> None:
+        """Pad away the part-line left under the grid.
+
+        The area is rarely an exact multiple of the line height. Tk keeps the
+        last line at the bottom edge, so the leftover pixels showed up as a
+        sliver of history above the grid's first row. Growing the vertical
+        padding by the slack makes the grid fill the area exactly.
+        """
+        try:
+            line_h = max(1, self._font.metrics("linespace"))
+            inner = self.text.winfo_height() - 2 * (PAD_Y + self._border())
+            slack = max(0, inner - rows * line_h)
+            pady = PAD_Y + slack // 2
+            if int(float(self.text.cget("pady"))) != pady:
+                self.text.configure(pady=pady)
+        except (tk.TclError, ValueError):
+            pass
 
     def fit(self) -> None:
         """Match the buffer, and the remote pty, to the visible area."""
         self._fit_job = None
         try:
             size = self.grid_size()
-            if size is None or size == self._last_grid:
+            if size is None:
+                return
+            self._absorb_slack(size[0])
+            if size == self._last_grid:
                 return
             rows, cols = size
             self._last_grid = size

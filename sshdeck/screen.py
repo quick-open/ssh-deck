@@ -106,23 +106,52 @@ class Screen:
 
     # -- geometry ---------------------------------------------------------- #
     def resize(self, rows: int, cols: int) -> None:
-        """Resize the grid, preserving content from the top-left."""
+        """Resize the grid to *rows* x *cols*, keeping the cursor on screen.
+
+        Content is kept from the top-left, except when the grid shrinks below
+        the cursor: then whole lines are retired off the top (into scrollback
+        on the main screen) so the line being typed on -- the prompt, or the
+        status line of a full-screen program -- stays visible, the way xterm
+        behaves.  The saved main buffer is resized too while the alternate
+        screen is active, so leaving ``vi``/``less``/``top`` after a resize
+        restores a grid of the right shape.
+        """
         rows, cols = max(1, int(rows)), max(1, int(cols))
         if rows == self.rows and cols == self.cols:
             return
-        grid = []
-        for r in range(rows):
-            old = self.grid[r] if r < len(self.grid) else []
-            row = list(old[:cols])
-            row += [BLANK] * (cols - len(row))
-            grid.append(row)
-        self.grid = grid
+        self.grid, self.row = self._reshape(
+            self.grid, self.row, rows, cols,
+            keep_history=not self.in_alt_screen)
+        if self._alt is not None:
+            saved = self._alt
+            saved["grid"], saved["row"] = self._reshape(
+                saved["grid"], saved["row"], rows, cols, keep_history=True)
+            saved["col"] = min(saved["col"], cols - 1)
+            saved["top"], saved["bottom"] = 0, rows - 1
         self.rows, self.cols = rows, cols
         self.scroll_top = 0
         self.scroll_bottom = rows - 1
         self.row = min(self.row, rows - 1)
         self.col = min(self.col, cols - 1)
         self._pending_wrap = False
+
+    def _reshape(self, grid, cursor_row, rows, cols, keep_history):
+        """Return ``(grid, cursor_row)`` reshaped to *rows* x *cols*."""
+        grid = list(grid)
+        drop = max(0, cursor_row - (rows - 1))
+        if drop:
+            for line in grid[:drop]:
+                if keep_history and self._scrollback_limit:
+                    self.scrollback.append(line)
+            grid = grid[drop:]
+            cursor_row -= drop
+        out = []
+        for r in range(rows):
+            old = grid[r] if r < len(grid) else []
+            row = list(old[:cols])
+            row += [BLANK] * (cols - len(row))
+            out.append(row)
+        return out, max(0, min(cursor_row, rows - 1))
 
     # -- writing ----------------------------------------------------------- #
     def _write(self, text: str, style: Style) -> None:
@@ -214,6 +243,8 @@ class Screen:
             self._goto(self.row, self.col - self._num(raw, 1))
         elif kind == A.CURSOR_COLUMN:
             self._goto(self.row, self._num(raw, 1) - 1)
+        elif kind == A.CURSOR_ROW:
+            self._goto(self._num(raw, 1) - 1, self.col)
         elif kind == A.CURSOR_SAVE:
             self._saved = (self.row, self.col, self.parser.style)
         elif kind == A.CURSOR_RESTORE:
@@ -300,7 +331,12 @@ class Screen:
             for r in range(0, self.row):
                 self.grid[r] = _blank_row(self.cols)
             self._erase_line("1")
-        else:                                    # 2/3: whole display
+        elif mode == "3":                        # xterm: erase saved lines
+            # `clear` sends 2J then 3J. Treating 3 as "erase the screen"
+            # was harmless, but leaving history in place meant the old
+            # screenful sat above the grid after every clear.
+            self.scrollback.clear()
+        else:                                    # 2: whole display
             self.grid = [_blank_row(self.cols) for _ in range(self.rows)]
 
     def _erase_line(self, mode: str) -> None:

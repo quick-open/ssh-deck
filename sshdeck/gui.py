@@ -27,15 +27,17 @@ Design goals baked in here (mirrors the QuickOpen house style):
 from __future__ import annotations
 
 import os
+import posixpath
 import sys
 import threading
+
+from . import __version__ as APP_VERSION   # one source of truth (was a stale "1.0.0")
 
 # NOTE: tkinter/customtkinter are imported lazily inside main()/build_app so that
 # merely importing this module (e.g. during packaging or on a headless CI box)
 # never fails.
 
 APP_NAME = "SSHDeck"
-APP_VERSION = "1.0.0"
 WINDOW_TITLE = "SSHDeck — by QuickOpen (quickopen.ai)"
 PROJECT_URL = "https://quickopen.ai"
 ACCENT = "#2ecf80"      # UI-accent registry override (icon is near-black)
@@ -102,6 +104,17 @@ def human_size(num_bytes):
     return f"{size:.1f}TB"
 
 
+def _fmt_mtime(ts):
+    """Local "YYYY-MM-DD HH:MM" for a POSIX time; blank when unknown."""
+    if not ts:
+        return ""
+    try:
+        import time
+        return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
+    except (OverflowError, OSError, ValueError):
+        return ""
+
+
 def open_with_default_app(path):
     """Open a file/URL with the OS default application, guarded."""
     try:
@@ -145,7 +158,14 @@ def build_app():
     from . import sftp as sftpmod
     from .errors import SSHDeckError
 
+    import tkinter.font as tkfont
+
     MONO = ("Consolas", 10) if sys.platform == "win32" else ("Monospace", 10)
+    #: Small / Medium / Large -> CustomTkinter widget scaling for the chrome.
+    UI_SCALE = {"small": 0.9, "medium": 1.0, "large": 1.15}
+    #: SFTP list font per preset, in pixels (negative = pixels in Tk), so it
+    #: matches Aura's body text (12px) rather than growing with the DPI.
+    LIST_PT = {"small": -11, "medium": -13, "large": -15}
 
     # -- the main window --------------------------------------------------
     class App(aura.AuraApp):
@@ -169,6 +189,12 @@ def build_app():
             self._forwards = []          # [(spec, stopper)]
 
             self._set_icon()
+            # Text size preference: read before any panel is built so every
+            # widget (and the first terminal) starts at the remembered size.
+            self._font_size_var = tk.StringVar(value=guiconfig.get_font_size())
+            self._list_font = tkfont.Font(family=aura._family(), size=-13)
+            self._apply_font_size(self._font_size_var.get(), persist=False,
+                                  initial=True)
             self._build_menu()
 
             # header-right live connection indicator
@@ -286,6 +312,130 @@ def build_app():
                     "each time SSHDeck starts.")
                 return
 
+        # ---- text size + preferences
+        def _term_font(self):
+            return termview.terminal_font(
+                getattr(self, "_font_size_var", None) and
+                self._font_size_var.get() or "medium")
+
+        def _apply_font_size(self, size, persist=True, initial=False):
+            """Apply Small/Medium/Large everywhere and remember it.
+
+            Terminals get the new face and then refit, which recomputes their
+            rows/cols and resizes the remote pty -- a bigger font means fewer
+            cells, and the remote program has to be told.
+            """
+            if size not in UI_SCALE:
+                size = "medium"
+            self._font_size_var.set(size)
+            if persist:
+                guiconfig.set_font_size(size)
+            scale = UI_SCALE[size]
+            if not initial or scale != 1.0:
+                try:
+                    ctk.set_widget_scaling(scale)
+                except Exception:
+                    pass
+                if not initial:
+                    # CustomTkinter re-grids every widget when the scaling
+                    # changes, which re-shows a collapsed sidebar and can
+                    # leave the current section unmapped. Put both back.
+                    self.after(60, self._restore_layout)
+            try:
+                self._list_font.configure(size=LIST_PT[size])
+                rowh = self._list_font.metrics("linespace") + 8
+                ttk.Style(self).configure("SFTP.Treeview",
+                                          font=self._list_font, rowheight=rowh)
+            except Exception:
+                pass
+            for attr in ("_nav_tree", "_sess_tree"):
+                tree = getattr(self, attr, None)
+                if tree is not None:
+                    tree.set_font_scale(scale)
+            for attr in ("_local_list", "_remote_list"):
+                tree = getattr(self, attr, None)
+                if tree is not None:
+                    self._size_list_columns(tree)
+            font = termview.terminal_font(size)
+            for entry in getattr(self, "_terms", {}).values():
+                try:
+                    entry["view"].set_font(font)
+                except Exception:
+                    pass
+            if not initial:
+                self.set_status(f"Text size: {size.capitalize()}")
+
+        def _restore_layout(self):
+            try:
+                if self.active_section:
+                    self.show(self.active_section)
+                self._set_sidebar(getattr(self, "_sidebar_open", False))
+            except Exception:
+                pass
+
+        def _open_preferences(self):
+            """A small dialog for the remembered preferences."""
+            top = ctk.CTkToplevel(self)
+            top.title("Preferences — SSHDeck")
+            top.transient(self)
+            top.resizable(False, False)
+            body = ctk.CTkFrame(top, fg_color="transparent")
+            body.pack(fill="both", expand=True, padx=18, pady=16)
+
+            aura.SectionLabel(body, "TEXT SIZE").pack(anchor="w")
+            size_var = tk.StringVar(value=self._font_size_var.get())
+            seg = ctk.CTkSegmentedButton(
+                body, values=["Small", "Medium", "Large"],
+                command=lambda v: size_var.set(v.lower()))
+            seg.set(size_var.get().capitalize())
+            seg.pack(anchor="w", pady=(4, 14))
+
+            aura.SectionLabel(body, "SFTP SORT ORDER").pack(anchor="w")
+            pref = guiconfig.get_sftp_sort()
+            labels = {"name": "Name", "size": "Size", "mtime": "Modified",
+                      "type": "Type"}
+            rev = {v: k for k, v in labels.items()}
+            pane_vars = {}
+            for pane in guiconfig.SFTP_PANES:
+                row = ctk.CTkFrame(body, fg_color="transparent")
+                row.pack(fill="x", pady=3)
+                ctk.CTkLabel(row, text=pane.capitalize(), width=70,
+                             anchor="w").pack(side="left")
+                kv = tk.StringVar(value=labels[pref[pane]["key"]])
+                dv = tk.StringVar(value="Descending" if pref[pane]["desc"]
+                                  else "Ascending")
+                aura.AuraOption(row, values=list(labels.values()), width=120,
+                                variable=kv).pack(side="left", padx=(0, 8))
+                aura.AuraOption(row, values=["Ascending", "Descending"],
+                                width=130, variable=dv).pack(side="left")
+                pane_vars[pane] = (kv, dv)
+            dirs_var = tk.BooleanVar(value=pref["dirs_first"])
+            ctk.CTkCheckBox(body, text="Folders first", variable=dirs_var,
+                            onvalue=True, offvalue=False).pack(
+                anchor="w", pady=(8, 14))
+
+            def apply_and_close():
+                for pane, (kv, dv) in pane_vars.items():
+                    guiconfig.set_sftp_sort(pane, rev.get(kv.get(), "name"),
+                                            dv.get() == "Descending")
+                guiconfig.set_sftp_sort(dirs_first=bool(dirs_var.get()))
+                self._load_sftp_sort()
+                if size_var.get() != self._font_size_var.get():
+                    self._apply_font_size(size_var.get())
+                top.destroy()
+
+            btns = ctk.CTkFrame(body, fg_color="transparent")
+            btns.pack(fill="x")
+            aura.AuraButton(btns, "Save", kind="primary",
+                            command=apply_and_close).pack(side="right")
+            aura.AuraButton(btns, "Cancel", kind="secondary",
+                            command=top.destroy).pack(side="right", padx=8)
+            self._prefs_win = top
+            try:
+                top.after(50, top.grab_set)
+            except Exception:
+                pass
+
         # ---- collapsible sidebar
         def _install_sidebar_toggle(self):
             """Add a ⯈/⯇ button that folds the section sidebar away.
@@ -368,11 +518,36 @@ def build_app():
             filem.add_command(label="Exit", command=self._on_close)
             bar.add_cascade(label="File", menu=filem)
 
+            sessm = tk.Menu(bar, tearoff=0)
+            sessm.add_command(label="New session…", command=self._nav_new)
+            sessm.add_command(label="Edit session…", command=self._nav_edit)
+            sessm.add_command(label="Duplicate session",
+                              command=self._duplicate_session)
+            sessm.add_separator()
+            sessm.add_command(label="Move up", accelerator="Alt+Up",
+                              command=lambda: self._move_selected(-1))
+            sessm.add_command(label="Move down", accelerator="Alt+Down",
+                              command=lambda: self._move_selected(1))
+            sessm.add_separator()
+            sessm.add_command(label="Delete session…",
+                              command=self._delete_session)
+            bar.add_cascade(label="Session", menu=sessm)
+
             viewm = tk.Menu(bar, tearoff=0)
             viewm.add_command(
                 label="Toggle dark mode",
                 command=lambda: self.set_theme(
                     "light" if self.theme == "dark" else "dark"))
+            sizem = tk.Menu(viewm, tearoff=0)
+            for value, text in (("small", "Small"), ("medium", "Medium"),
+                                ("large", "Large")):
+                sizem.add_radiobutton(
+                    label=text, value=value, variable=self._font_size_var,
+                    command=lambda v=value: self._apply_font_size(v))
+            viewm.add_cascade(label="Text size", menu=sizem)
+            viewm.add_separator()
+            viewm.add_command(label="Preferences…",
+                              command=self._open_preferences)
             bar.add_cascade(label="View", menu=viewm)
 
             helpm = tk.Menu(bar, tearoff=0)
@@ -599,8 +774,16 @@ def build_app():
             self._sess_tree = navigator.SessionTree(
                 box,
                 on_select=lambda _name: self._load_selected(),
-                on_connect=lambda _name: self._connect())
+                # (This used to call a non-existent self._connect, so a
+                # double-click here raised instead of connecting.) Terminals
+                # live in the navigator, so connect there and show it.
+                on_connect=lambda name: (self.show("navigator"),
+                                         self._nav_connect(name)),
+                on_reorder=self._reorder_sessions,
+                on_duplicate=self._duplicate_session,
+                on_delete=lambda _name: self._delete_session())
             self._sess_tree.pack(fill="both", expand=True)
+            self._sess_tree.set_font_scale(UI_SCALE[self._font_size_var.get()])
             btns = ctk.CTkFrame(left.body, fg_color="transparent")
             btns.pack(fill="x", pady=(10, 0))
             aura.AuraButton(btns, "New", kind="secondary",
@@ -608,6 +791,12 @@ def build_app():
             aura.AuraButton(btns, "Delete", kind="danger",
                             command=self._delete_session, width=72).pack(
                 side="left", padx=(8, 0))
+            aura.AuraButton(btns, "▲", kind="secondary", width=34,
+                            command=lambda: self._move_selected(-1)).pack(
+                side="left", padx=(8, 0))
+            aura.AuraButton(btns, "▼", kind="secondary", width=34,
+                            command=lambda: self._move_selected(1)).pack(
+                side="left", padx=(4, 0))
 
             right = aura.Card(body, title="Connection details")
             right.pack(side="left", fill="both", expand=True)
@@ -680,16 +869,78 @@ def build_app():
 
             self._refresh_sessions()
 
-        def _refresh_sessions(self):
+        def _refresh_sessions(self, select=None):
+            """Reload the store into EVERY view of it.
+
+            The navigator tree, the Sessions editor tree, the SFTP session
+            picker and the recent menu are separate widgets; refreshing only
+            the one on screen is why a newly saved session did not show up in
+            the navigator until restart. Every add/edit/delete/duplicate/
+            reorder goes through here.
+            """
             try:
                 self._sessions_cache = sessionsmod.load_all()
             except SSHDeckError as exc:
                 self._sessions_cache = []
                 self._show_error(str(exc))
-            self._sess_tree.set_sessions(self._sessions_cache)
+            for attr in ("_sess_tree", "_nav_tree"):
+                tree = getattr(self, attr, None)
+                if tree is None:
+                    continue
+                try:
+                    tree.set_sessions(self._sessions_cache)
+                    if select:
+                        tree.select(select)
+                except Exception:
+                    pass
+            if getattr(self, "_sftp_pick", None) is not None:
+                self._sftp_refresh_sessions()
+
+        def _active_tree(self):
+            """The session tree on the visible section (navigator default)."""
+            if getattr(self, "active_section", None) == "sessions" and \
+                    getattr(self, "_sess_tree", None) is not None:
+                return self._sess_tree
+            return getattr(self, "_nav_tree", None) or getattr(
+                self, "_sess_tree", None)
+
+        def _reorder_sessions(self, order):
+            """Persist a new profile order (plaintext store or vault alike)."""
+            try:
+                sessionsmod.reorder(order)
+            except SSHDeckError as exc:
+                self._show_error(str(exc))
+            tree = self._active_tree()
+            keep = tree.selected_name() if tree is not None else None
+            self._refresh_sessions(select=keep)
+            self.set_status("Session order saved")
+
+        def _move_selected(self, delta):
+            tree = self._active_tree()
+            name = tree.selected_name() if tree is not None else None
+            if not name:
+                self._show_error("Select a session to move.")
+                return
+            tree.move(name, delta)
+
+        def _duplicate_session(self, name=None):
+            if name is None:
+                tree = self._active_tree()
+                name = tree.selected_name() if tree is not None else None
+            if not name:
+                self._show_error("Select a session to duplicate.")
+                return
+            try:
+                copy = sessionsmod.duplicate(name)
+            except SSHDeckError as exc:
+                self._show_error(str(exc))
+                return
+            self._refresh_sessions(select=copy.name)
+            self.report_success(f"Duplicated {name!r} as {copy.name!r}.")
 
         def _selected_session(self):
-            name = self._sess_tree.selected_name()
+            tree = getattr(self, "_sess_tree", None)
+            name = tree.selected_name() if tree is not None else None
             if not name:
                 return None
             return next((s for s in self._sessions_cache if s.name == name), None)
@@ -730,11 +981,16 @@ def build_app():
             except SSHDeckError as exc:
                 self._show_error(str(exc))
                 return
-            self._refresh_sessions()
+            self._refresh_sessions(select=session.name)
             self.report_success(f"Saved session {session.name!r}.")
 
         def _delete_session(self):
-            s = self._selected_session()
+            # Act on the tree the user is looking at: the navigator and the
+            # Sessions editor keep separate selections.
+            tree = self._active_tree()
+            name = tree.selected_name() if tree is not None else None
+            s = next((x for x in getattr(self, "_sessions_cache", [])
+                      if x.name == name), None)
             if not s:
                 self._show_error("Select a session to delete.")
                 return
@@ -785,6 +1041,9 @@ def build_app():
                     if tid == tab_id:
                         entry["view"].pack(fill="both", expand=True)
                         entry["view"].text.focus_set()
+                        # A hidden tab missed any resize or font change made
+                        # while it was in the background: refit on show.
+                        self.after_idle(entry["view"].fit)
                     else:
                         entry["view"].pack_forget()
                 except tk.TclError:
@@ -856,7 +1115,7 @@ def build_app():
             self._tabs.add(tab_id, label, state=navigator.CONNECTING)
 
             view = termview.TerminalView(
-                self._term_area,
+                self._term_area, font=self._term_font(),
                 on_input=lambda data, c=chan: self._send(c, data),
                 on_title=lambda t, i=tab_id: self._tab_title(i, t),
                 on_activity=lambda i=tab_id: self._tabs.mark_activity(i),
@@ -949,7 +1208,11 @@ def build_app():
             self._nav_tree = navigator.SessionTree(
                 left,
                 on_connect=self._nav_connect,
-                on_select=self._nav_select)
+                on_select=self._nav_select,
+                on_properties=lambda _name: self._nav_edit(),
+                on_reorder=self._reorder_sessions,
+                on_duplicate=self._duplicate_session,
+                on_delete=lambda _name: self._delete_session())
 
             # Bottom-anchored controls are packed BEFORE the tree. The tree
             # expands to fill what is left, and with pack() a widget added
@@ -968,6 +1231,7 @@ def build_app():
                             command=self._nav_edit).pack(side="left")
 
             self._nav_tree.pack(fill="both", expand=True, padx=4, pady=(0, 6))
+            self._nav_tree.set_font_scale(UI_SCALE[self._font_size_var.get()])
 
             # -- right: tabs over the stacked terminals
             right = ctk.CTkFrame(split, fg_color="transparent")
@@ -995,7 +1259,7 @@ def build_app():
 
         def _nav_refresh(self):
             try:
-                self._nav_tree.set_sessions(sessionsmod.load_all())
+                self._refresh_sessions()
             except Exception:
                 pass
 
@@ -1096,7 +1360,7 @@ def build_app():
                 return
 
             view = termview.TerminalView(
-                self._term_area,
+                self._term_area, font=self._term_font(),
                 on_input=lambda data, c=chan: self._send(c, data),
                 on_title=lambda t, i=tab_id: self._tab_title(i, t),
                 on_activity=lambda i=tab_id: self._tabs.mark_activity(i),
@@ -1169,13 +1433,10 @@ def build_app():
                 side="left", fill="x", expand=True, padx=(0, 6))
             aura.AuraButton(lpr, "Go", kind="secondary", width=48,
                             command=self._local_refresh).pack(side="left")
-            self._local_list = tk.Listbox(lp.body, height=16, activestyle="none",
-                                          exportselection=False,
-                                          font=aura.font(role="body"))
-            self._local_list.pack(fill="both", expand=True, pady=8)
-            aura.track(self._local_list, "listbox")
+            self._local_list = self._file_list(lp.body, "local")
             self._local_list.bind("<Double-Button-1>",
                                   lambda e: self._local_enter())
+            self._local_list.bind("<Return>", lambda e: self._local_enter())
             aura.AuraButton(lp.body, "Upload →", kind="primary",
                             command=self._sftp_upload).pack(anchor="w")
 
@@ -1189,13 +1450,10 @@ def build_app():
                 side="left", fill="x", expand=True, padx=(0, 6))
             aura.AuraButton(rpr, "Go", kind="secondary", width=48,
                             command=self._remote_refresh).pack(side="left")
-            self._remote_list = tk.Listbox(rp.body, height=16, activestyle="none",
-                                           exportselection=False,
-                                           font=aura.font(role="body"))
-            self._remote_list.pack(fill="both", expand=True, pady=8)
-            aura.track(self._remote_list, "listbox")
+            self._remote_list = self._file_list(rp.body, "remote")
             self._remote_list.bind("<Double-Button-1>",
                                    lambda e: self._remote_enter())
+            self._remote_list.bind("<Return>", lambda e: self._remote_enter())
             rb = ctk.CTkFrame(rp.body, fg_color="transparent")
             rb.pack(fill="x")
             aura.AuraButton(rb, "← Download", kind="primary",
@@ -1214,6 +1472,7 @@ def build_app():
             self._sftp = None
             self._local_entries = []
             self._remote_entries = []
+            self._remote_raw = []
             self._local_refresh()
 
         def _xfer_progress(self, done, total):
@@ -1224,39 +1483,189 @@ def build_app():
                     text=f"{human_size(done)} / {human_size(total)}")
             self.after(0, upd)
 
+        # ---- sortable file lists (both panes) ---------------------------- #
+        SORT_COLUMNS = (("name", "Name", 240, "w"), ("size", "Size", 80, "e"),
+                        ("mtime", "Modified", 130, "w"),
+                        ("type", "Type", 70, "w"))
+
+        def _file_list(self, parent, pane):
+            """A Name/Size/Modified/Type list whose headers sort it.
+
+            Click a header to sort by it; click it again to flip the
+            direction. The choice is per pane and remembered.
+            """
+            if not hasattr(self, "_sftp_sort"):
+                self._load_sftp_sort(refresh=False)
+            box = ctk.CTkFrame(parent, fg_color="transparent")
+            box.pack(fill="both", expand=True, pady=8)
+            cols = [c[0] for c in self.SORT_COLUMNS]
+            tree = ttk.Treeview(box, columns=cols[1:], show="tree headings",
+                                selectmode="browse", style="SFTP.Treeview",
+                                height=6)
+            for key, text, width, anchor in self.SORT_COLUMNS:
+                col = "#0" if key == "name" else key
+                tree.heading(col, text=text, anchor=anchor,
+                             command=lambda k=key, p=pane: self._sort_by(p, k))
+                tree.column(col, width=width, anchor=anchor,
+                            stretch=(key == "name"), minwidth=40)
+            sb = ttk.Scrollbar(box, orient="vertical", command=tree.yview)
+            tree.configure(yscrollcommand=sb.set)
+            sb.pack(side="right", fill="y")
+            tree.pack(side="left", fill="both", expand=True)
+            tree.bind("<Button-3>",
+                      lambda e, p=pane: self._sort_menu(e, p))
+            self._sort_headings(tree, pane)
+            self._size_list_columns(tree)
+            return tree
+
+        def _size_list_columns(self, tree):
+            """Size/Modified/Type wide enough for their text at this size."""
+            f = self._list_font
+            pad = 22
+            try:
+                tree.column("size", width=f.measure("999.9MB") + pad)
+                tree.column("mtime", width=f.measure("2026-12-31 23:59") + pad)
+                tree.column("type", width=f.measure("folder") + pad)
+            except tk.TclError:
+                pass
+
+        def _load_sftp_sort(self, refresh=True):
+            self._sftp_sort = guiconfig.get_sftp_sort()
+            if not refresh:
+                return
+            for pane, attr in (("local", "_local_list"),
+                               ("remote", "_remote_list")):
+                tree = getattr(self, attr, None)
+                if tree is not None:
+                    self._sort_headings(tree, pane)
+            self._show_sorted("local")
+            self._show_sorted("remote")
+
+        def _sort_headings(self, tree, pane):
+            """Mark the sorted column with ▲/▼ so the order is visible."""
+            pref = self._sftp_sort[pane]
+            for key, text, _w, _a in self.SORT_COLUMNS:
+                col = "#0" if key == "name" else key
+                mark = ""
+                if key == pref["key"]:
+                    mark = "  ▼" if pref["desc"] else "  ▲"
+                try:
+                    tree.heading(col, text=text + mark)
+                except tk.TclError:
+                    pass
+
+        def _sort_by(self, pane, key, desc=None):
+            pref = self._sftp_sort[pane]
+            if desc is None:
+                desc = (not pref["desc"]) if pref["key"] == key else False
+            self._sftp_sort = guiconfig.set_sftp_sort(pane, key, desc)
+            tree = self._local_list if pane == "local" else self._remote_list
+            self._sort_headings(tree, pane)
+            self._show_sorted(pane)
+
+        def _sort_menu(self, event, pane):
+            """Right-click on a list: the same sort choices as a menu."""
+            pref = self._sftp_sort[pane]
+            menu = tk.Menu(self, tearoff=0)
+            key_var = tk.StringVar(value=pref["key"])
+            desc_var = tk.BooleanVar(value=pref["desc"])
+            dirs_var = tk.BooleanVar(value=self._sftp_sort["dirs_first"])
+            for key, text, _w, _a in self.SORT_COLUMNS:
+                menu.add_radiobutton(
+                    label=f"Sort by {text.lower()}", value=key,
+                    variable=key_var,
+                    command=lambda k=key: self._sort_by(pane, k, pref["desc"]))
+            menu.add_separator()
+            menu.add_radiobutton(label="Ascending", value=False,
+                                 variable=desc_var,
+                                 command=lambda: self._sort_by(
+                                     pane, pref["key"], False))
+            menu.add_radiobutton(label="Descending", value=True,
+                                 variable=desc_var,
+                                 command=lambda: self._sort_by(
+                                     pane, pref["key"], True))
+            menu.add_separator()
+            menu.add_checkbutton(label="Folders first", variable=dirs_var,
+                                 command=lambda: self._set_dirs_first(
+                                     dirs_var.get()))
+            self._sort_menu_vars = (key_var, desc_var, dirs_var)
+            aura.style_menu(menu)
+            try:
+                menu.tk_popup(event.x_root, event.y_root)
+            finally:
+                menu.grab_release()
+            return "break"
+
+        def _set_dirs_first(self, flag):
+            self._sftp_sort = guiconfig.set_sftp_sort(dirs_first=flag)
+            self._show_sorted("local")
+            self._show_sorted("remote")
+
+        def _show_sorted(self, pane):
+            """Re-sort the pane's current listing and redraw it."""
+            pref = self._sftp_sort[pane]
+            raw = (getattr(self, "_local_raw", []) if pane == "local"
+                   else getattr(self, "_remote_raw", []))
+            entries = sftpmod.sort_entries(raw, pref["key"], pref["desc"],
+                                           self._sftp_sort["dirs_first"])
+            tree = getattr(self, "_local_list" if pane == "local"
+                           else "_remote_list", None)
+            if tree is None:
+                return
+            if pane == "local":
+                self._local_entries = [".."] + entries
+            else:
+                self._remote_entries = [".."] + entries
+            tree.delete(*tree.get_children())
+            tree.insert("", "end", iid="0", text="▸ ..",
+                        values=("", "", ""))
+            for i, e in enumerate(entries, start=1):
+                tree.insert("", "end", iid=str(i),
+                            text=("▸ " if e.is_dir else "   ") + e.name,
+                            values=("" if e.is_dir else human_size(e.size),
+                                    _fmt_mtime(e.mtime),
+                                    sftpmod.entry_type(e)))
+
+        @staticmethod
+        def _list_index(tree):
+            sel = tree.selection()
+            if not sel:
+                return None
+            try:
+                return int(sel[0])
+            except ValueError:
+                return None
+
         def _local_refresh(self):
             path = self._local_path.get() or os.path.expanduser("~")
             try:
-                names = sorted(os.listdir(path),
-                               key=lambda n: (not os.path.isdir(
-                                   os.path.join(path, n)), n.lower()))
-            except Exception as exc:
-                self._show_error(f"Cannot list {path}: {exc}")
+                raw = sftpmod.local_listdir(path)
+            except SSHDeckError as exc:
+                self._show_error(str(exc))
                 return
-            self._local_entries = [".."] + names
-            self._local_list.delete(0, "end")
-            self._local_list.insert("end", "▸ ..")
-            for n in names:
-                is_dir = os.path.isdir(os.path.join(path, n))
-                self._local_list.insert("end", ("▸ " if is_dir else "   ") + n)
+            self._local_raw = raw
+            self._show_sorted("local")
 
         def _local_enter(self):
-            sel = self._local_list.curselection()
-            if not sel:
+            idx = self._list_index(self._local_list)
+            if idx is None:
                 return
-            name = self._local_entries[sel[0]]
             base = self._local_path.get()
-            target = os.path.abspath(os.path.join(base, name))
+            if idx == 0:
+                target = os.path.dirname(os.path.abspath(base))
+            else:
+                target = os.path.abspath(
+                    os.path.join(base, self._local_entries[idx].name))
             if os.path.isdir(target):
                 self._local_path.set(target)
                 self._local_refresh()
 
         def _selected_local(self):
-            sel = self._local_list.curselection()
-            if not sel or sel[0] == 0:
+            idx = self._list_index(self._local_list)
+            if not idx:
                 return None
             return os.path.join(self._local_path.get(),
-                                self._local_entries[sel[0]])
+                                self._local_entries[idx].name)
 
         # ---- transfer queue -------------------------------------------- #
         def _build_xfer_queue(self, parent):
@@ -1412,23 +1821,18 @@ def build_app():
             def work():
                 return self._sftp.listdir(path)
             def ok(entries):
-                self._remote_entries = [".."] + entries
-                self._remote_list.delete(0, "end")
-                self._remote_list.insert("end", "▸ ..")
-                for e in entries:
-                    self._remote_list.insert(
-                        "end", ("▸ " if e.is_dir else "   ") + e.name)
+                self._remote_raw = list(entries)
+                self._show_sorted("remote")
                 self.report_success(f"{len(entries)} item(s) in {path}")
             self._bg(work, ok, busy="Listing…")
 
         def _remote_enter(self):
-            sel = self._remote_list.curselection()
-            if not sel:
+            idx = self._list_index(self._remote_list)
+            if idx is None:
                 return
-            idx = sel[0]
             base = self._remote_path.get()
             if idx == 0:
-                target = os.path.dirname(base.rstrip("/")) or "/"
+                target = posixpath.dirname(base.rstrip("/")) or "/"   # remote paths are POSIX, also on Windows
             else:
                 e = self._remote_entries[idx]
                 if not e.is_dir:
@@ -1438,10 +1842,10 @@ def build_app():
             self._remote_refresh()
 
         def _selected_remote(self):
-            sel = self._remote_list.curselection()
-            if not sel or sel[0] == 0:
+            idx = self._list_index(self._remote_list)
+            if not idx:
                 return None
-            return self._remote_entries[sel[0]]
+            return self._remote_entries[idx]
 
         def _sftp_upload(self):
             if self._sftp is None:

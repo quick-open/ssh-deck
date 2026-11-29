@@ -68,12 +68,19 @@ class SessionTree(tk.Frame):
     def __init__(self, master, *,
                  on_connect: Optional[Callable[[str], None]] = None,
                  on_select: Optional[Callable[[str], None]] = None,
-                 on_properties: Optional[Callable[[str], None]] = None, **kw):
+                 on_properties: Optional[Callable[[str], None]] = None,
+                 on_reorder: Optional[Callable[[List[str]], None]] = None,
+                 on_duplicate: Optional[Callable[[str], None]] = None,
+                 on_delete: Optional[Callable[[str], None]] = None, **kw):
         super().__init__(master, **kw)
         self._on_connect = on_connect
         self._on_select = on_select
         self._on_properties = on_properties
+        self._on_reorder = on_reorder
+        self._on_duplicate = on_duplicate
+        self._on_delete = on_delete
         self._sessions: List[object] = []
+        self._drag: Optional[Dict] = None
 
         self.filter_var = tk.StringVar()
         self.filter_var.trace_add("write", lambda *_: self.refresh())
@@ -108,11 +115,51 @@ class SessionTree(tk.Frame):
         self.tree.bind("<Return>", self._double_click)
         self.tree.bind("<<TreeviewSelect>>", self._selected)
         self.tree.bind("<Button-3>", self._context)
+        # Reordering: drag a session with the left button, or Alt+Up/Down
+        # (Alt rather than Ctrl, which Treeview already uses for focus moves).
+        self.tree.bind("<ButtonPress-1>", self._drag_start, add="+")
+        self.tree.bind("<B1-Motion>", self._drag_motion, add="+")
+        self.tree.bind("<ButtonRelease-1>", self._drag_end, add="+")
+        self.tree.bind("<Alt-Up>", lambda _e: self._move_selected(-1))
+        self.tree.bind("<Alt-Down>", lambda _e: self._move_selected(1))
 
     # -- data ------------------------------------------------------------- #
     def set_sessions(self, sessions: List[object]) -> None:
+        """Replace the list, keeping the current selection when it survives."""
+        keep = self.selected_name()
         self._sessions = list(sessions)
         self.refresh()
+        if keep:
+            self.select(keep)
+
+    def select(self, name: str) -> bool:
+        """Select and reveal *name*; False when it is not shown."""
+        try:
+            if not self.tree.exists(name):
+                return False
+            self.tree.selection_set(name)
+            self.tree.focus(name)
+            self.tree.see(name)
+            return True
+        except tk.TclError:
+            return False
+
+    def names(self) -> List[str]:
+        """Session names in display (= saved) order, ignoring the filter."""
+        return [getattr(s, "name", "") for s in self._sessions]
+
+    def set_font_scale(self, scale: float) -> None:
+        """Follow the Small/Medium/Large preference (tree face + row height)."""
+        try:
+            base = tkfont.nametofont("TkDefaultFont")
+            size = abs(int(base.cget("size"))) or 10
+            self._tree_font.configure(size=max(7, int(round((size - 1) * scale))))
+            ttk.Style(self).configure(
+                self._style_name,
+                rowheight=max(ROW_HEIGHT,
+                              self._tree_font.metrics("linespace") + 4))
+        except Exception:
+            pass
 
     def refresh(self) -> None:
         needle = self.filter_var.get().strip().lower()
@@ -167,11 +214,121 @@ class SessionTree(tk.Frame):
         if self._on_properties:
             menu.add_command(label="Properties…",
                              command=lambda: self._on_properties(name))
+        if self._on_duplicate:
+            menu.add_command(label="Duplicate",
+                             command=lambda: self._on_duplicate(name))
+        if self._on_reorder:
+            order = self.names()
+            idx = order.index(name) if name in order else -1
+            menu.add_separator()
+            menu.add_command(label="Move up", accelerator="Alt+Up",
+                             state="normal" if idx > 0 else "disabled",
+                             command=lambda: self.move(name, -1))
+            menu.add_command(label="Move down", accelerator="Alt+Down",
+                             state=("normal" if 0 <= idx < len(order) - 1
+                                    else "disabled"),
+                             command=lambda: self.move(name, 1))
+        if self._on_delete:
+            menu.add_separator()
+            menu.add_command(label="Delete…",
+                             command=lambda: self._on_delete(name))
         try:
             menu.tk_popup(event.x_root, event.y_root)
         finally:
             menu.grab_release()
         return "break"
+
+
+    # -- reordering --------------------------------------------------------- #
+    @staticmethod
+    def moved(order: List[str], name: str, delta: int) -> List[str]:
+        """*order* with *name* shifted by *delta* places (clamped)."""
+        order = list(order)
+        if name not in order:
+            return order
+        i = order.index(name)
+        j = max(0, min(len(order) - 1, i + delta))
+        order.insert(j, order.pop(i))
+        return order
+
+    @staticmethod
+    def dropped(order: List[str], name: str, target: str,
+                after: bool) -> List[str]:
+        """*order* with *name* placed before (or *after*) *target*."""
+        order = list(order)
+        if name not in order or target not in order or name == target:
+            return order
+        order.remove(name)
+        j = order.index(target) + (1 if after else 0)
+        order.insert(j, name)
+        return order
+
+    def move(self, name: str, delta: int) -> None:
+        order = self.names()
+        new = self.moved(order, name, delta)
+        if new != order:
+            self._apply_order(new, name)
+
+    def _move_selected(self, delta: int) -> str:
+        name = self.selected_name()
+        if name:
+            self.move(name, delta)
+        return "break"
+
+    def _apply_order(self, new: List[str], keep: Optional[str]) -> None:
+        """Show *new* immediately, then let the owner persist it."""
+        by_name = {getattr(s, "name", ""): s for s in self._sessions}
+        self._sessions = [by_name[n] for n in new if n in by_name]
+        self.refresh()
+        if keep:
+            self.select(keep)
+        if self._on_reorder:
+            self._on_reorder(list(new))
+
+    def _drag_start(self, event) -> None:
+        row = self.tree.identify_row(event.y)
+        self._drag = None
+        if row and row != "__root__" and not self.tree.get_children(row):
+            self._drag = {"name": row, "y": event.y, "active": False}
+
+    def _drag_motion(self, event) -> None:
+        drag = self._drag
+        if not drag or not self._on_reorder:
+            return
+        if not drag["active"] and abs(event.y - drag["y"]) < 6:
+            return                       # a click, not a drag (yet)
+        if self.filter_var.get().strip():
+            return                       # a filtered view has no stable order
+        drag["active"] = True
+        self.tree.configure(cursor="sb_v_double_arrow")
+        target = self.tree.identify_row(event.y)
+        if target and target != "__root__":
+            self.tree.selection_set(drag["name"])
+
+    def _drag_end(self, event) -> None:
+        drag, self._drag = self._drag, None
+        try:
+            self.tree.configure(cursor="")
+        except tk.TclError:
+            pass
+        if not drag or not drag["active"]:
+            return
+        target = self.tree.identify_row(event.y)
+        order = self.names()
+        if not target or target == "__root__":
+            # Dropped below the last row (or above the first): send it there.
+            new = list(order)
+            new.remove(drag["name"])
+            if event.y <= 0:
+                new.insert(0, drag["name"])
+            else:
+                new.append(drag["name"])
+        else:
+            bbox = self.tree.bbox(target)
+            after = bool(bbox) and event.y > bbox[1] + bbox[3] / 2
+            new = self.dropped(order, drag["name"], target, after)
+        if new != order:
+            self._apply_order(new, drag["name"])
 
 
 class TabStrip(tk.Frame):

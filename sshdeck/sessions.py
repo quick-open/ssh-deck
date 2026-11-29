@@ -242,3 +242,84 @@ def remove(name, path=None):
         raise SSHDeckError(f"no session named {name!r} to remove")
     save_all(kept, path)
     return True
+
+
+# -- ordering ----------------------------------------------------------------
+# The store is a JSON list, so the order of that list *is* the user's order:
+# it round-trips through the plaintext file and through the encrypted vault
+# envelope alike (both hold the same list), and a file written before
+# reordering existed simply loads in the order it was saved. No separate
+# "order" field is needed, which keeps old files and the vault format as-is.
+def names(path=None):
+    """Profile names in their saved order."""
+    return [s.name for s in load_all(path)]
+
+
+def reorder(order, path=None):
+    """Persist a new order given as a list of profile names.
+
+    Names not mentioned keep their relative order and go to the end, so a
+    caller holding a slightly stale list (or a filtered view) can never drop a
+    profile. Unknown names are ignored.
+    """
+    sessions = load_all(path)
+    by_name = {s.name: s for s in sessions}
+    seen = set()
+    result = []
+    for name in order or []:
+        if name in by_name and name not in seen:
+            result.append(by_name[name])
+            seen.add(name)
+    result += [s for s in sessions if s.name not in seen]
+    if [s.name for s in result] != [s.name for s in sessions]:
+        save_all(result, path)
+    return [s.name for s in result]
+
+
+def move(name, delta, path=None):
+    """Move *name* by *delta* places (negative = up). Returns the new index.
+
+    Clamped at either end, so "move up" on the first profile is a no-op
+    rather than an error.
+    """
+    order = names(path)
+    if name not in order:
+        raise SSHDeckError(f"no session named {name!r} to move")
+    i = order.index(name)
+    j = max(0, min(len(order) - 1, i + int(delta)))
+    if i != j:
+        order.insert(j, order.pop(i))
+        reorder(order, path)
+    return j
+
+
+def move_to(name, index, path=None):
+    """Move *name* so it sits at *index* (clamped). Returns the new index."""
+    order = names(path)
+    if name not in order:
+        raise SSHDeckError(f"no session named {name!r} to move")
+    order.remove(name)
+    j = max(0, min(len(order), int(index)))
+    order.insert(j, name)
+    reorder(order, path)
+    return j
+
+
+def duplicate(name, path=None):
+    """Copy profile *name* to a fresh "<name> (copy)" right after it."""
+    sessions = load_all(path)
+    src = next((s for s in sessions if s.name == name), None)
+    if src is None:
+        raise SSHDeckError(f"no session named {name!r} to duplicate")
+    taken = {s.name for s in sessions}
+    new_name = f"{name} (copy)"
+    n = 2
+    while new_name in taken:
+        new_name = f"{name} (copy {n})"
+        n += 1
+    data = src.to_dict()
+    data["name"] = new_name
+    copy = Session.from_dict(data)
+    sessions.insert(sessions.index(src) + 1, copy)
+    save_all(sessions, path)
+    return copy

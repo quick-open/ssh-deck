@@ -47,6 +47,7 @@ CURSOR_DOWN = "cursor_down"
 CURSOR_FORWARD = "cursor_forward"
 CURSOR_BACK = "cursor_back"
 CURSOR_COLUMN = "cursor_column"
+CURSOR_ROW = "cursor_row"            # value: 1-based row (VPA); column kept
 CURSOR_SAVE = "cursor_save"
 CURSOR_RESTORE = "cursor_restore"
 INSERT_LINES = "insert_lines"
@@ -295,7 +296,9 @@ class AnsiParser:
         if kind is not None:
             flush(); out.append(Action(kind, params)); return
         if final == "d":                      # VPA -- absolute row
-            flush(); out.append(Action(CURSOR_POS, f"{params or '1'};")); return
+            # Row only: the column must stay put (top/less use VPA to jump
+            # to a line and then keep writing where they were).
+            flush(); out.append(Action(CURSOR_ROW, params or "1")); return
         # Device reports and anything else: ignored rather than printed.
 
     def _osc(self, body: str, out: List[object], flush) -> None:

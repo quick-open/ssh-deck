@@ -23,9 +23,10 @@ python -m sshdeck --help    # CLI
 
 ## Features
 
-- **Session profiles** — save host, port, user, auth method (key / password / agent), private-key path and an optional jump host. Profiles are plain JSON at `%LOCALAPPDATA%\SSHDeck\config.json`. **No secret is ever written to disk:** passwords and key passphrases are prompted for at connect time.
-- **Interactive terminal** — a real login shell over the connection, in a threaded read loop so the UI never freezes.
-- **Dual-pane SFTP browser** — local files on the left, remote on the right; upload, download, make folders and delete, with background transfers.
+- **Session profiles** — save host, port, user, auth method (key / password / agent), private-key path and an optional jump host. Profiles are plain JSON at `%LOCALAPPDATA%\SSHDeck\config.json`. **No secret is ever written to disk:** passwords and key passphrases are prompted for at connect time. Reorder them by dragging in the navigator, with **Move up / Move down** (right-click or the Session menu) or **Alt+Up / Alt+Down**; the order is saved with the profiles (also inside the encrypted vault when a master password is set).
+- **Interactive terminal** — a real login shell over the connection, in a threaded read loop so the UI never freezes. The terminal grid always matches the visible area and the remote pty follows every window, pane or font change, so `vi`, `less` and `top` fit without scrolling.
+- **Text size** — Small / Medium / Large (View menu or Preferences), applied to the terminal and the rest of the window and remembered across restarts.
+- **Dual-pane SFTP browser** — local files on the left, remote on the right; upload, download, make folders and delete, with background transfers. Sort either pane by name, size, modified date or type, ascending or descending (click a column header or right-click for the menu), folders first; the choice is remembered.
 - **Key management** — generate `ed25519` / `rsa` / `ecdsa` key pairs (optionally passphrase-encrypted), and copy the `authorized_keys` public line to the clipboard.
 - **Port forwards** — describe and set up local (`-L`) and remote (`-R`) tunnels over the current connection.
 - **Jump hosts** — connect through a bastion with an OpenSSH-style `ProxyJump` (`user@bastion:22`).

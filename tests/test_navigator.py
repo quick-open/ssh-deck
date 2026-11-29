@@ -201,3 +201,41 @@ def test_the_root_folder_is_not_connectable(root):
     tree.tree.selection_set("__root__")
     tree._double_click()
     assert connected == []
+
+
+# --------------------------------------------------------------------------- #
+# Reordering
+# --------------------------------------------------------------------------- #
+def test_moved_shifts_and_clamps():
+    assert SessionTree.moved(["a", "b", "c"], "c", -1) == ["a", "c", "b"]
+    assert SessionTree.moved(["a", "b", "c"], "a", -1) == ["a", "b", "c"]
+    assert SessionTree.moved(["a", "b", "c"], "a", 5) == ["b", "c", "a"]
+    assert SessionTree.moved(["a"], "zz", 1) == ["a"]
+
+
+def test_dropped_before_or_after_target():
+    assert SessionTree.dropped(["a", "b", "c", "d"], "d", "b", False) == \
+        ["a", "d", "b", "c"]
+    assert SessionTree.dropped(["a", "b", "c", "d"], "a", "c", True) == \
+        ["b", "c", "a", "d"]
+    assert SessionTree.dropped(["a", "b"], "a", "a", True) == ["a", "b"]
+
+
+def test_move_redraws_at_once_and_reports_the_order(root):
+    got = []
+    tree = SessionTree(root, on_reorder=got.append)
+    tree.set_sessions([Session("a", "h"), Session("b", "h"), Session("c", "h")])
+    tree.select("c")
+    tree._move_selected(-1)
+    assert got == [["a", "c", "b"]]
+    assert list(tree.tree.get_children("__root__")) == ["a", "c", "b"]
+    assert tree.selected_name() == "c"                 # selection follows
+
+
+def test_set_sessions_shows_new_profiles_and_keeps_selection(root):
+    tree = SessionTree(root)
+    tree.set_sessions([Session("a", "h"), Session("b", "h")])
+    tree.select("b")
+    tree.set_sessions([Session("a", "h"), Session("b", "h"), Session("new", "h")])
+    assert "new" in tree.tree.get_children("__root__")
+    assert tree.selected_name() == "b"

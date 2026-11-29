@@ -1,7 +1,8 @@
-r"""Tiny JSON-backed config for SSHDeck (theme + recent sessions).
+r"""Tiny JSON-backed config for SSHDeck (theme, recent sessions, preferences).
 
-Stores just two things and never raises: the chosen theme ("light"/"dark") and a
-short list of recently-connected session names.  On Windows the file lives at
+Never raises.  Stores the chosen theme ("light"/"dark"), a short list of
+recently-connected session names, the text size preset and the SFTP sort
+preference.  On Windows the file lives at
 ``%LOCALAPPDATA%\SSHDeck\config.json``; elsewhere it falls back to
 ``~/.sshdeck/config.json``.  The same directory is used by :mod:`sshdeck.sessions`
 for the session store, so :func:`config_dir` is the one shared location.
@@ -19,6 +20,11 @@ APP_DIRNAME = "SSHDeck"
 CONFIG_NAME = "config.json"
 MAX_RECENT = 10
 VALID_THEMES = ("light", "dark")
+#: UI/terminal text size presets (see :func:`get_font_size`).
+FONT_SIZES = ("small", "medium", "large")
+#: SFTP pane sort keys: name, size, modified time, type (file extension).
+SORT_KEYS = ("name", "size", "mtime", "type")
+SFTP_PANES = ("local", "remote")
 
 
 def config_dir():
@@ -42,7 +48,30 @@ def config_path():
 
 def _defaults():
     return {"theme": "light", "recent": [], "global_key": "",
-            "master_prompt_seen": False}
+            "master_prompt_seen": False, "font_size": "medium",
+            "sftp_sort": _default_sort()}
+
+
+def _default_sort():
+    return {"local": {"key": "name", "desc": False},
+            "remote": {"key": "name", "desc": False},
+            "dirs_first": True}
+
+
+def _clean_sort(data):
+    """Validate a stored SFTP sort preference, falling back per field."""
+    out = _default_sort()
+    if not isinstance(data, dict):
+        return out
+    for pane in SFTP_PANES:
+        pref = data.get(pane)
+        if isinstance(pref, dict):
+            if pref.get("key") in SORT_KEYS:
+                out[pane]["key"] = pref["key"]
+            out[pane]["desc"] = bool(pref.get("desc", False))
+    if "dirs_first" in data:
+        out["dirs_first"] = bool(data.get("dirs_first"))
+    return out
 
 
 def load():
@@ -62,6 +91,9 @@ def load():
             if isinstance(gk, str):
                 cfg["global_key"] = gk
             cfg["master_prompt_seen"] = bool(data.get("master_prompt_seen", False))
+            if data.get("font_size") in FONT_SIZES:
+                cfg["font_size"] = data["font_size"]
+            cfg["sftp_sort"] = _clean_sort(data.get("sftp_sort"))
     except Exception:
         pass  # missing/corrupt -> defaults; never fatal
     return cfg
@@ -76,6 +108,9 @@ def save(cfg):
             "recent": [p for p in cfg.get("recent", []) if isinstance(p, str)][:MAX_RECENT],
             "global_key": cfg.get("global_key", "") if isinstance(cfg.get("global_key", ""), str) else "",
             "master_prompt_seen": bool(cfg.get("master_prompt_seen", False)),
+            "font_size": (cfg.get("font_size")
+                          if cfg.get("font_size") in FONT_SIZES else "medium"),
+            "sftp_sort": _clean_sort(cfg.get("sftp_sort")),
         }
         tmp = config_path() + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
@@ -145,3 +180,38 @@ def set_master_prompt_seen(flag):
     cfg = load()
     cfg["master_prompt_seen"] = bool(flag)
     save(cfg)
+
+
+def get_font_size():
+    """The chosen text size preset: "small", "medium" (default) or "large"."""
+    size = load().get("font_size", "medium")
+    return size if size in FONT_SIZES else "medium"
+
+
+def set_font_size(size):
+    if size not in FONT_SIZES:
+        return
+    cfg = load()
+    cfg["font_size"] = size
+    save(cfg)
+
+
+def get_sftp_sort():
+    """The SFTP sort preference: per-pane ``{"key", "desc"}`` + ``dirs_first``."""
+    return _clean_sort(load().get("sftp_sort"))
+
+
+def set_sftp_sort(pane=None, key=None, desc=None, dirs_first=None):
+    """Update part of the SFTP sort preference (unknown values are ignored)."""
+    cfg = load()
+    pref = _clean_sort(cfg.get("sftp_sort"))
+    if pane in SFTP_PANES:
+        if key in SORT_KEYS:
+            pref[pane]["key"] = key
+        if desc is not None:
+            pref[pane]["desc"] = bool(desc)
+    if dirs_first is not None:
+        pref["dirs_first"] = bool(dirs_first)
+    cfg["sftp_sort"] = pref
+    save(cfg)
+    return pref
