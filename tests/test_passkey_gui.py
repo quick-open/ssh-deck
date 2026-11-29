@@ -246,3 +246,104 @@ def test_manage_dialog(root):
     assert str(m.add_btn.cget("state")) == "normal"
     shot(root, m, "sshdeck-manage-keys.png")
     m.destroy()
+
+
+# --------------------------------------------------------------------------- #
+# Security-key SSH keys: prompts during connect, generation dialog
+# --------------------------------------------------------------------------- #
+def _sk_key(dev, uv=True):
+    from sshdeck import skkey
+
+    class _UI(passkey.Interaction):
+        def request_pin(self):
+            return "1234"
+    fac = lambda ui: skkey.SkToken(ui, device=dev)
+    return skkey.generate(fac(_UI()), "ssh:", "auto", uv, False, "me@test",
+                          token_factory=fac)
+
+
+def test_sk_prompter_pin_and_touch(root):
+    from sshdeck import passkey_gui
+    dev = soft()
+    key = _sk_key(dev)
+    pr = passkey_gui.SKPrompter(root, key)
+    key.interaction = pr
+    out = {}
+    t = threading.Thread(target=lambda: out.update(sig=key.sign_ssh_data(b"data")), daemon=True)
+    t.start()
+    assert pump(root, lambda: pr._pin_req is not None, 5)
+    assert "8 tries left" in pr.detail.get()
+    shot(root, pr.win, "sshdeck-sk-connect-pin.png")
+    pr.pin_var.set("1234"); pr._pin_submit()
+    assert pump(root, lambda: not t.is_alive() and pr.win is None, 10)
+    assert "sig" in out
+
+
+def test_sk_prompter_timeout_cancels_without_freezing(root, monkeypatch):
+    from sshdeck import passkey_gui
+
+    class HangToken:
+        def __init__(self, ui):
+            self.ui, self.ev = ui, threading.Event()
+
+        def sign(self, *a):
+            self.ui.prompt_touch()
+            self.ev.wait(30)
+            raise passkey.Cancelled("The security key was not touched (cancelled).")
+
+        def cancel(self):
+            self.ev.set()
+
+    key = _sk_key(soft())
+    key.token_factory = HangToken
+    monkeypatch.setattr(passkey_gui.SKPrompter, "timeout_s", 1.5)
+    pr = passkey_gui.SKPrompter(root, key)
+    key.interaction = pr
+    err = {}
+
+    def run():
+        try:
+            key.sign_ssh_data(b"x")
+        except Exception as exc:
+            err["e"] = exc
+    ticks = {"n": 0}
+
+    def tick():
+        ticks["n"] += 1
+        root.after(50, tick)
+    root.after(50, tick)
+    t = threading.Thread(target=run, daemon=True); t.start()
+    assert pump(root, lambda: not t.is_alive(), 6)
+    assert isinstance(err.get("e"), passkey.Cancelled)
+    assert ticks["n"] >= 15 and pr.win is None
+
+
+def test_sk_absent_fallback_offers_password(root, monkeypatch):
+    from sshdeck import passkey_gui
+    monkeypatch.setattr(passkey_gui.messagebox, "askokcancel", lambda *a, **k: True)
+    monkeypatch.setattr(passkey_gui.simpledialog, "askstring", lambda *a, **k: "pw")
+    assert passkey_gui.sk_absent_fallback(root, "/k/id_ed25519_sk", "plug it in") == "pw"
+    monkeypatch.setattr(passkey_gui.messagebox, "askokcancel", lambda *a, **k: False)
+    assert passkey_gui.sk_absent_fallback(root, "/k/id_ed25519_sk", "plug it in") is None
+
+
+def test_sk_generate_dialog_writes_openssh_files(root, tmp_path, monkeypatch):
+    import shutil, subprocess
+    from sshdeck import passkey_gui, skkey
+    dev = soft(pin=None)
+    monkeypatch.setattr(passkey_gui.messagebox, "showinfo", lambda *a, **k: None)
+    got = {}
+    d = passkey_gui.SKGenerateDialog(
+        root, on_created=lambda *a: got.update(a=a),
+        token_factory=lambda ui: skkey.SkToken(ui, device=dev), status_fn=OK)
+    d.out.set(str(tmp_path / "id_ed25519_sk"))
+    d.uv.set(False)
+    pump(root, lambda: False, 0.3)
+    shot(root, d, "sshdeck-sk-generate.png")
+    d._create()
+    priv, pub, line = got["a"]
+    assert line.startswith("sk-ssh-ed25519@openssh.com ")
+    assert open(pub).read().strip() == line
+    if shutil.which("ssh-keygen"):
+        y = subprocess.run(["ssh-keygen", "-y", "-f", priv], capture_output=True, text=True)
+        assert y.stdout.split()[:2] == line.split()[:2]

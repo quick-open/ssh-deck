@@ -780,7 +780,7 @@ def build_app():
                     if stored:
                         try:
                             pkey = identity.unlock(key_path, stored)
-                            return password, stored, pkey
+                            return self._sk_ready(password, stored, pkey, key_path)
                         except SSHDeckError:
                             pass          # stale: fall back to typing it
                     passphrase = self._prompt_secret(
@@ -796,6 +796,26 @@ def build_app():
                     self._offer_store_secret(session, "passphrase", passphrase)
                 except SSHDeckError:
                     pkey = None      # unreadable/unsupported: let connect report
+            return self._sk_ready(password, passphrase, pkey, key_path)
+
+        def _sk_ready(self, password, passphrase, pkey, key_path):
+            """Security-key SSH key (sk-ssh-ed25519 / sk-ecdsa): wire the PIN
+            and touch prompts, or fall back when the key is not there."""
+            try:
+                from . import skkey, passkey, passkey_gui
+            except Exception:
+                return password, passphrase, pkey
+            if not isinstance(pkey, skkey.SKKey):
+                return password, passphrase, pkey
+            ok, why = passkey.status()
+            if not ok:
+                got = passkey_gui.sk_absent_fallback(self, key_path, why)
+                if got is None:
+                    self._set_status("Ready")
+                    return None
+                # pkey None + password: the other keys in ~/.ssh, then the password
+                return got, None, None
+            pkey.interaction = passkey_gui.SKPrompter(self, pkey)
             return password, passphrase, pkey
 
         def connect(self, session, then=None):
@@ -2100,8 +2120,12 @@ def build_app():
             self._k_comment = tk.StringVar()
             aura.AuraEntry(prow, textvariable=self._k_comment, width=150).pack(
                 side="left")
-            aura.AuraButton(g, "Generate", kind="primary",
-                            command=self._gen_key).pack(anchor="w", pady=(8, 0))
+            grow = ctk.CTkFrame(g, fg_color="transparent")
+            grow.pack(fill="x", pady=(8, 0))
+            aura.AuraButton(grow, "Generate", kind="primary",
+                            command=self._gen_key).pack(side="left")
+            aura.AuraButton(grow, "New security-key SSH key…", kind="secondary",
+                            command=self._gen_sk_key).pack(side="left", padx=8)
 
             show = aura.Card(frame, title="Public key")
             show.pack(fill="both", expand=True, pady=(14, 0))
@@ -2115,6 +2139,23 @@ def build_app():
                                 relief="flat", padx=8, pady=6)
             self._pub.pack(fill="both", expand=True, pady=(8, 0))
             aura.track(self._pub, "text")
+
+        def _gen_sk_key(self):
+            """ed25519-sk / ecdsa-sk on a FIDO2 key (YubiKey etc.)."""
+            from . import passkey, passkey_gui
+            ok, why = passkey.status(require_device=False)
+            if not ok:
+                self._show_error(why)
+                return
+
+            def created(priv, pub, line):
+                try:
+                    self._pub.delete("1.0", "end")
+                    self._pub.insert("1.0", line)
+                except Exception:
+                    pass
+                self.report_success(f"Security-key SSH key saved: {priv}")
+            passkey_gui.SKGenerateDialog(self, on_created=created)
 
         def _browse_out(self):
             p = filedialog.asksaveasfilename(title="Save key as")

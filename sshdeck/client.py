@@ -82,6 +82,8 @@ def connect(session, password=None, passphrase=None, timeout=DEFAULT_TIMEOUT,
 
     if pkey is None and session.auth == "key" and session.key_path:
         pkey = load_key(session.key_path, passphrase=passphrase)
+        if password and type(pkey).__name__ == "SKKey":
+            pkey = None          # security key absent: the user chose the password
 
     jump_client = None
     sock = None
@@ -99,7 +101,9 @@ def connect(session, password=None, passphrase=None, timeout=DEFAULT_TIMEOUT,
         sock=sock,
     )
     if session.auth == "key":
-        connect_kwargs.update(pkey=pkey, password=None, passphrase=passphrase,
+        # password is normally None here; it is set only when a security-key
+        # SSH key was absent and the user chose to fall back to the password
+        connect_kwargs.update(pkey=pkey, password=password, passphrase=passphrase,
                               allow_agent=False, look_for_keys=(pkey is None))
     elif session.auth == "password":
         connect_kwargs.update(password=password, allow_agent=False,
@@ -121,6 +125,12 @@ def connect(session, password=None, passphrase=None, timeout=DEFAULT_TIMEOUT,
 def _raise_connect_error(exc, target, jump=False):
     """Translate a paramiko/socket exception into a clean SSHDeckError."""
     where = f"jump host {target}" if jump else target
+    try:
+        from .passkey import PasskeyError
+        if isinstance(exc, PasskeyError):          # security-key SSH keys
+            raise SSHDeckError(f"security key: {exc} ({where})")
+    except ImportError:                            # pragma: no cover
+        pass
     if isinstance(exc, paramiko.AuthenticationException):
         raise SSHDeckError(f"authentication failed for {where}")
     if isinstance(exc, paramiko.BadHostKeyException):

@@ -115,6 +115,15 @@ def load_key(path, passphrase=None):
     if not path or not os.path.exists(path):
         raise SSHDeckError(f"key file not found: {path}")
     passphrase = passphrase or None
+    from . import skkey                    # OpenSSH FIDO2 (sk-*) handle files
+    if skkey.is_sk_file(path):
+        try:
+            return skkey.SKKey.from_file(path, passphrase=passphrase)
+        except skkey.SKPassphraseRequired:
+            raise SSHDeckError(
+                f"{path} is encrypted -- a passphrase is required (or it is wrong)")
+        except skkey.SKError as exc:
+            raise SSHDeckError(f"could not load {path}: {exc}")
     saw_password_error = False
     for loader in _LOADERS:
         try:

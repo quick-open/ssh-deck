@@ -79,6 +79,15 @@ def _load(path: str, passphrase: Optional[str]):
     if not os.path.isfile(path):
         raise KeyError_(f"No private key at {path}.")
 
+    from . import skkey                    # OpenSSH FIDO2 (sk-*) handle files
+    if skkey.is_sk_file(path):
+        try:
+            return skkey.SKKey.from_file(path, passphrase=passphrase)
+        except skkey.SKPassphraseRequired as exc:
+            raise PassphraseRequired(f"{os.path.basename(path)}: {exc}")
+        except (skkey.SKError, OSError) as exc:
+            raise KeyError_(f"Could not read {path}: {exc}")
+
     last: Optional[Exception] = None
     for cls in (paramiko.Ed25519Key, paramiko.ECDSAKey, paramiko.RSAKey,
                 getattr(paramiko, "DSSKey", None)):

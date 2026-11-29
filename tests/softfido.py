@@ -31,7 +31,7 @@ import os
 import struct
 
 from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519
 
 from fido2 import cbor
 from fido2.ctap import CtapDevice, CtapError
@@ -75,12 +75,13 @@ class SoftFido2Device(CtapDevice):
     """In-memory CTAP2 authenticator. ``pin=None`` = no PIN set."""
 
     def __init__(self, pin=None, touch=None, hmac_secret=True, ctap21=True,
-                 cred_id_len=64):
+                 cred_id_len=64, ed25519=True):
         self.pin = pin
         self.touch = touch or (lambda: True)
         self.hmac_secret = hmac_secret
         self.ctap21 = ctap21
         self.cred_id_len = cred_id_len
+        self.ed25519 = ed25519            # False = a token without EdDSA
         self.creds = {}
         self.touches = 0
         self.pin_retries = 8
@@ -94,6 +95,7 @@ class SoftFido2Device(CtapDevice):
         from cryptography.hazmat.primitives import serialization as ser
         return {"pin": self.pin, "ctap21": self.ctap21, "creds": {
             cid.hex(): {"rp_hash": c["rp_hash"].hex(), "hmac": c["hmac"],
+                        "alg": c.get("alg", -7),
                         "cr_uv": c["cr_uv"].hex(), "cr_nouv": c["cr_nouv"].hex(),
                         "priv": c["priv"].private_bytes(
                             ser.Encoding.DER, ser.PrivateFormat.PKCS8,
@@ -107,6 +109,7 @@ class SoftFido2Device(CtapDevice):
         for cid, c in state["creds"].items():
             dev.creds[bytes.fromhex(cid)] = {
                 "rp_hash": bytes.fromhex(c["rp_hash"]), "hmac": c["hmac"],
+                "alg": c.get("alg", -7),
                 "cr_uv": bytes.fromhex(c["cr_uv"]),
                 "cr_nouv": bytes.fromhex(c["cr_nouv"]),
                 "priv": ser.load_der_private_key(bytes.fromhex(c["priv"]), None)}
@@ -229,7 +232,9 @@ class SoftFido2Device(CtapDevice):
         cdh, rp, params = req.get(1), req.get(2), req.get(4)
         if cdh is None or rp is None or params is None:
             raise CtapError(ERR_MISSING_PARAMETER)
-        if not any(p.get("alg") == -7 for p in params):
+        algs = [p.get("alg") for p in params]
+        alg = next((a for a in algs if a == -7 or (a == -8 and self.ed25519)), None)
+        if alg is None:
             raise CtapError(ERR_UNSUPPORTED_ALGORITHM)
         rp_id = rp["id"]
         rp_hash = hashlib.sha256(rp_id.encode()).digest()
@@ -245,21 +250,26 @@ class SoftFido2Device(CtapDevice):
                 self._user_presence(on_keepalive)
                 raise CtapError(ERR_CREDENTIAL_EXCLUDED)
         self._user_presence(on_keepalive)
-        priv = ec.generate_private_key(ec.SECP256R1())
+        priv = (ed25519.Ed25519PrivateKey.generate() if alg == -8
+                else ec.generate_private_key(ec.SECP256R1()))
         cred_id = os.urandom(self.cred_id_len)
         want_hmac = bool((req.get(6) or {}).get("hmac-secret")) and self.hmac_secret
         cr_uv = os.urandom(32)
         self.creds[cred_id] = {
-            "rp_hash": rp_hash, "priv": priv, "hmac": want_hmac,
+            "rp_hash": rp_hash, "priv": priv, "hmac": want_hmac, "alg": alg,
             "cr_uv": cr_uv,
             # CTAP 2.0 keys have ONE CredRandom; 2.1 keys keep two.
             "cr_nouv": os.urandom(32) if self.ctap21 else cr_uv,
         }
         ext = {"hmac-secret": True} if want_hmac else None
         flags = 0x01 | (0x04 if uv else 0)
-        auth_data = self._auth_data(rp_id, flags,
-                                    (cred_id, _cose_ec2(priv.public_key(), -7)),
-                                    ext)
+        if alg == -8:
+            from cryptography.hazmat.primitives import serialization as ser
+            cose = {1: 1, 3: -8, -1: 6, -2: priv.public_key().public_bytes(
+                ser.Encoding.Raw, ser.PublicFormat.Raw)}
+        else:
+            cose = _cose_ec2(priv.public_key(), -7)
+        auth_data = self._auth_data(rp_id, flags, (cred_id, cose), ext)
         return {1: "none", 2: auth_data, 3: {}}
 
     def _get_assertion(self, req, on_keepalive):
@@ -302,5 +312,8 @@ class SoftFido2Device(CtapDevice):
             ext = {"hmac-secret": proto.encrypt(shared, out)}
         flags = (0x01 if up else 0) | (0x04 if uv else 0)
         auth_data = self._auth_data(rp_id, flags, None, ext)
-        sig = cred["priv"].sign(auth_data + cdh, ec.ECDSA(hashes.SHA256()))
+        if cred.get("alg") == -8:
+            sig = cred["priv"].sign(auth_data + cdh)
+        else:
+            sig = cred["priv"].sign(auth_data + cdh, ec.ECDSA(hashes.SHA256()))
         return {1: {"type": "public-key", "id": cred_id}, 2: auth_data, 3: sig}

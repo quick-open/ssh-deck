@@ -116,6 +116,7 @@ class KeyDialog(tk.Toplevel):
         self._worker = None
         self._pin_req = None
         self._auth = None
+        self._iface = None
         self._cancelled = threading.Event()
         try:
             self.grab_set()
@@ -161,7 +162,8 @@ class KeyDialog(tk.Toplevel):
         self._q = queue.Queue()
         self._cancelled = threading.Event()
         try:
-            self._auth = self.auth_factory(_TkInteraction(self._q, self._cancelled))
+            self._iface = _TkInteraction(self._q, self._cancelled)
+            self._auth = self.auth_factory(self._iface)
         except Exception as exc:
             self._err(exc)
             return
@@ -192,8 +194,10 @@ class KeyDialog(tk.Toplevel):
                 elif msg[0] == "pin":
                     self._pin_req = msg
                     self.status.set("Enter the security key's PIN.")
+                    left = getattr(self._iface, "pin_retries", None)
                     self.detail.set("The key's own PIN (set in its maker's app), "
-                                    "not your SSHDeck master password.")
+                                    "not your SSHDeck master password."
+                                    + (f" {left} tries left." if left is not None else ""))
                     self.pin_var.set("")
                     self.pin_row.pack(anchor="w", pady=6)
                     self.pin_entry.focus_set()
@@ -468,3 +472,247 @@ class ManageKeysDialog(tk.Toplevel):
         except Exception as exc:
             messagebox.showerror("SSHDeck", str(exc), parent=self)
         self._fill()
+
+
+# --------------------------------------------------------------------------- #
+# Security-key SSH keys (sk-ssh-ed25519 / sk-ecdsa): prompts during connect
+# --------------------------------------------------------------------------- #
+class SKPrompter(passkey.Interaction):
+    """PIN / touch prompts for a security-key SSH key while paramiko signs
+    on a worker thread. The worker calls request_pin / prompt_touch /
+    finished; the Tk thread polls and shows a small window with Cancel. A
+    watchdog cancels a touch nobody gives within ``timeout_s``."""
+
+    timeout_s = TIMEOUT_S
+
+    def __init__(self, master, key, title="SSHDeck - security key"):
+        self.master, self.key, self.title = master, key, title
+        self.q = queue.Queue()
+        self.win = None
+        self.pin_retries = None
+        self._pin_req = None
+        self._deadline = None
+        self._stopped = False
+        self.cancelled = threading.Event()
+        master.after(50, self._poll)
+
+    # worker side
+    def request_pin(self):
+        box, ev = {"pin": None}, threading.Event()
+        self.q.put(("pin", self.pin_retries, box, ev))
+        while not ev.wait(0.2):
+            if self.cancelled.is_set():
+                return None
+        return box["pin"]
+
+    def prompt_touch(self):
+        self.q.put(("touch",))
+
+    def finished(self):
+        self.q.put(("done",))
+
+    # Tk side
+    def _ensure(self):
+        if self.win is not None:
+            return
+        w = self.win = tk.Toplevel(self.master)
+        w.title(self.title)
+        w.configure(bg=_palette("bg", "#1e1f24"))
+        w.resizable(False, False)
+        body = ttk.Frame(w, padding=(18, 14, 18, 8)); body.pack(fill="both")
+        ttk.Label(body, text="Security key", font=("TkDefaultFont", 13, "bold")).pack(anchor="w")
+        ttk.Label(body, text=f"SSH key {self.key.key_type.split('@')[0]} "
+                             f"({self.key.comment or self.key.application})",
+                  wraplength=420).pack(anchor="w")
+        self.status = tk.StringVar(value="Touch your security key now.")
+        self.detail = tk.StringVar(value="")
+        ttk.Label(body, textvariable=self.status, font=("TkDefaultFont", 10, "bold"),
+                  wraplength=420).pack(anchor="w", pady=(8, 0))
+        ttk.Label(body, textvariable=self.detail, wraplength=420).pack(anchor="w")
+        self.pin_row = ttk.Frame(body)
+        ttk.Label(self.pin_row, text="Security-key PIN:").pack(side="left")
+        self.pin_var = tk.StringVar()
+        self.pin_entry = ttk.Entry(self.pin_row, textvariable=self.pin_var, show="*", width=18)
+        self.pin_entry.pack(side="left", padx=6)
+        ttk.Button(self.pin_row, text="OK", command=self._pin_submit).pack(side="left")
+        self.pin_entry.bind("<Return>", lambda _e: self._pin_submit())
+        bar = ttk.Frame(w, padding=(18, 6, 18, 14)); bar.pack(fill="x")
+        ttk.Button(bar, text="Cancel", command=self.cancel).pack(side="right")
+        w.protocol("WM_DELETE_WINDOW", self.cancel)
+
+    def _poll(self):
+        if self._stopped:
+            return
+        try:
+            while True:
+                msg = self.q.get_nowait()
+                if msg[0] == "done":
+                    self.stop()
+                    return
+                self._ensure()
+                if msg[0] == "touch":
+                    self.status.set("Touch your security key now.")
+                    if self._deadline is None:
+                        self._deadline = time.monotonic() + self.timeout_s
+                elif msg[0] == "pin":
+                    _k, retries, box, ev = msg
+                    self._pin_req = (box, ev)
+                    self.status.set("Enter the security key's PIN.")
+                    self.detail.set("" if retries is None else f"{retries} tries left "
+                                    "before the key locks its PIN.")
+                    self.pin_var.set("")
+                    self.pin_row.pack(anchor="w", pady=6)
+                    self.pin_entry.focus_set()
+        except queue.Empty:
+            pass
+        if self._deadline is not None and time.monotonic() > self._deadline:
+            self.detail.set("The security key did not respond in time.")
+            self.cancel()
+            return
+        self.master.after(50, self._poll)
+
+    def _pin_submit(self):
+        if self._pin_req is None:
+            return
+        box, ev = self._pin_req
+        box["pin"] = self.pin_var.get() or None
+        self.pin_var.set("")
+        self._pin_req = None
+        self.pin_row.pack_forget()
+        self.status.set("Touch your security key now.")
+        self.detail.set("")
+        self._deadline = time.monotonic() + self.timeout_s
+        ev.set()
+
+    def cancel(self):
+        self.cancelled.set()
+        if self._pin_req is not None:
+            self._pin_req[1].set()
+            self._pin_req = None
+        tok = getattr(self.key, "last_token", None)
+        try:
+            if tok is not None:
+                tok.cancel()
+        except Exception:
+            pass
+        self.stop()
+
+    def stop(self):
+        self._stopped = True
+        if self.win is not None:
+            try:
+                self.win.destroy()
+            except Exception:
+                pass
+            self.win = None
+
+
+def sk_absent_fallback(master, key_path, reason):
+    """Key not usable before connecting: offer the profile's other ways in.
+    Returns the typed server password, or None (do not connect). With the
+    password SSHDeck also tries the other keys in ~/.ssh first."""
+    if not messagebox.askokcancel(
+            "SSHDeck - security key",
+            f"Security key not found \u2014 {reason}\n\n"
+            f"The SSH key {os.path.basename(key_path)} needs it. Connect with "
+            "the server password instead? (Your other keys in ~/.ssh are "
+            "tried first.)", parent=master):
+        return None
+    pw = simpledialog.askstring("SSHDeck", "Server password:", show="*", parent=master)
+    return pw if pw else None
+
+
+class SKGenerateDialog(tk.Toplevel):
+    """'New security-key SSH key': ed25519-sk (ecdsa-sk fallback), options,
+    writes the handle file + .pub exactly like ssh-keygen."""
+
+    def __init__(self, master, on_created=None, token_factory=None, status_fn=None):
+        super().__init__(master)
+        self.title("SSHDeck - new security-key SSH key")
+        self.configure(bg=_palette("bg", "#1e1f24"))
+        self.resizable(False, False)
+        self.on_created = on_created
+        self.token_factory = token_factory
+        self.status_fn = status_fn
+        self.result = None
+        body = ttk.Frame(self, padding=(18, 14, 18, 6)); body.pack(fill="both")
+        ttk.Label(body, text="New security-key SSH key",
+                  font=("TkDefaultFont", 13, "bold")).grid(row=0, column=0, columnspan=3, sticky="w")
+        ttk.Label(body, wraplength=460, justify="left",
+                  text="The private key is created inside your FIDO2 key and never "
+                       "leaves it; the file saved here is only a handle. Same format "
+                       "as 'ssh-keygen -t ed25519-sk', so OpenSSH can use it too."
+                  ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(2, 8))
+        self.kt = tk.StringVar(value="auto")
+        self.app = tk.StringVar(value="ssh:")
+        import getpass, socket
+        try:
+            who = f"{getpass.getuser()}@{socket.gethostname()}"
+        except Exception:
+            who = "sshdeck"
+        self.comment = tk.StringVar(value=who)
+        self.out = tk.StringVar(value=os.path.join(os.path.expanduser("~"), ".ssh", "id_ed25519_sk"))
+        self.pp = tk.StringVar()
+        self.uv = tk.BooleanVar(value=True)
+        self.rk = tk.BooleanVar(value=False)
+        rows = [("Type", ttk.Combobox(body, textvariable=self.kt, state="readonly", width=34,
+                                      values=["auto", "ed25519", "ecdsa"])),
+                ("Application", ttk.Entry(body, textvariable=self.app, width=36)),
+                ("Comment", ttk.Entry(body, textvariable=self.comment, width=36)),
+                ("Save to", ttk.Entry(body, textvariable=self.out, width=36)),
+                ("File passphrase", ttk.Entry(body, textvariable=self.pp, show="*", width=36))]
+        for i, (lab, w) in enumerate(rows, start=2):
+            ttk.Label(body, text=lab).grid(row=i, column=0, sticky="w", pady=2, padx=(0, 8))
+            w.grid(row=i, column=1, sticky="we", pady=2)
+        ttk.Label(body, text="auto = Ed25519, ECDSA P-256 if the key lacks Ed25519",
+                  ).grid(row=2, column=2, sticky="w", padx=6)
+        ttk.Checkbutton(body, text="Require the key's PIN for every login (verify-required)",
+                        variable=self.uv).grid(row=7, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        ttk.Checkbutton(body, text="Store on the key (resident / discoverable)",
+                        variable=self.rk).grid(row=8, column=0, columnspan=3, sticky="w")
+        bar = ttk.Frame(self, padding=(18, 10, 18, 14)); bar.pack(fill="x")
+        ttk.Button(bar, text="Create", style="Accent.TButton", command=self._create).pack(side="left")
+        ttk.Button(bar, text="Cancel", command=self.destroy).pack(side="right")
+        try:
+            self.grab_set()
+        except tk.TclError:
+            pass
+
+    def _create(self):
+        from . import skkey
+        out = os.path.expanduser(self.out.get().strip())
+        if not out:
+            return
+        if os.path.exists(out) and not messagebox.askyesno(
+                "SSHDeck", f"{out} exists. Overwrite it?", parent=self):
+            return
+        kt = {"auto": "auto", "ed25519": "ed25519", "ecdsa": "ecdsa"}[self.kt.get()]
+        app, comment, uv, rk = self.app.get().strip() or "ssh:", self.comment.get(), \
+            bool(self.uv.get()), bool(self.rk.get())
+        factory = self.token_factory or (lambda ui: skkey.default_token(ui))
+        dlg = KeyDialog(self, "SSHDeck - new security-key SSH key",
+                        "Touch your security key to create the SSH key.",
+                        lambda tok: skkey.generate(tok, app, kt, uv, rk, comment),
+                        "Cancel", "Security key not found — plug it in and try again.",
+                        auth_factory=factory, status_fn=self.status_fn,
+                        cancel_label="Close")
+        self.wait_window(dlg)
+        key = dlg.result if isinstance(dlg.result, skkey.SKKey) else None
+        if key is None:
+            return
+        if kt == "auto" and key.key_type == skkey.SK_ECDSA and out.endswith("id_ed25519_sk"):
+            out = out[:-len("id_ed25519_sk")] + "id_ecdsa_sk"
+        try:
+            priv, pub = skkey.write_handle(out, key, self.pp.get() or None)
+        except Exception as exc:
+            messagebox.showerror("SSHDeck", f"Could not save the key: {exc}", parent=self)
+            return
+        self.result = (priv, pub, key.public_line())
+        if self.on_created:
+            self.on_created(priv, pub, key.public_line())
+        messagebox.showinfo(
+            "SSHDeck", f"Created {os.path.basename(priv)} ({key.key_type}).\n\n"
+            f"Public key saved as {pub} and shown in the Public key box: add "
+            "it to the server's ~/.ssh/authorized_keys"
+            + (" with the 'verify-required' option" if uv else "") + ".", parent=self)
+        self.destroy()
