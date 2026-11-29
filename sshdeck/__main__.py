@@ -302,17 +302,39 @@ def build_parser():
 
 def _key_check():
     """Security-key diagnostics: no vault content, no touch, no secrets."""
+    import os
     from . import passkey, masterkey, passkey_gui
-    print("\n".join(passkey.diagnose(passkey_gui.last_error_path())))
+    from .guiconfig import config_dir
+    lines = passkey.diagnose(passkey_gui.last_error_path())
     try:
         sec = masterkey.passkey_section()
-        print(f"  profile vault : {masterkey.vault_path()} "
-              f"({'present' if masterkey.is_configured() else 'none'})")
-        print(f"  keys in vault : {len(passkey.keys(sec))}"
-              + (f" (key PIN {'required' if sec.get('uv') else 'not required'},"
-                 f" offered first: {bool(sec.get('prefer', True))})" if sec else ""))
+        lines.append(f"  profile vault : {masterkey.vault_path()} "
+                     f"({'present' if masterkey.is_configured() else 'none'})")
+        lines.append(f"  keys in vault : {len(passkey.keys(sec))}"
+                     + (f" (key PIN {'required' if sec.get('uv') else 'not required'},"
+                        f" offered first: {bool(sec.get('prefer', True))})" if sec else ""))
     except Exception as exc:
-        print(f"  profile vault unreadable: {exc}")
+        lines.append(f"  profile vault unreadable: {exc}")
+    report = "\n".join(lines)
+    try:
+        os.makedirs(config_dir(), exist_ok=True)
+        out = os.path.join(config_dir(), "key-check.txt")
+        with open(out, "w", encoding="utf-8") as fh:
+            fh.write(report + "\n")
+        report += f"\n  (saved to {out})"
+    except OSError:
+        pass
+    if sys.stdout is not None:
+        print(report)
+    else:                                  # windowed exe: show it instead
+        try:
+            import tkinter as tk
+            from tkinter import messagebox
+            r = tk.Tk(); r.withdraw()
+            messagebox.showinfo("SSHDeck - security-key check", report)
+            r.destroy()
+        except Exception:
+            pass
     return 0
 
 

@@ -137,8 +137,13 @@ class KeyDialog(tk.Toplevel):
         except Exception:
             pass
 
-    def _fallback(self, reason):
-        self.status.set(self.fallback_msg)
+    def _fallback(self, reason, absent=True):
+        msg = self.fallback_msg
+        if not absent:                     # key answered but could not open it
+            msg = msg.replace("Security key not found", "The security key did not "
+                              "work").replace("Security key not available",
+                                              "The security key did not work")
+        self.status.set(msg)
         self.detail.set(reason or "")
         self.key_btn.configure(text="Try the security key again", state="normal",
                                style="TButton")
@@ -236,7 +241,9 @@ class KeyDialog(tk.Toplevel):
     def _err(self, exc):
         self.error = exc
         self._record(exc)
-        self._fallback(friendly(exc) + "  (details: quickopen-ssh-deck --key-check)")
+        absent = isinstance(exc, (passkey.Unavailable, passkey.Cancelled))
+        self._fallback(friendly(exc) + "  (details: quickopen-ssh-deck --key-check)",
+                       absent=absent)
 
     def _fallback_chosen(self):
         self._abort()

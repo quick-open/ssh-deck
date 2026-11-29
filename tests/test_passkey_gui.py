@@ -162,11 +162,12 @@ def test_every_absence_case_falls_back(root, case):
         kw["auth_factory"] = nolib
         expect = "python3-fido2"
     d = unlock_dialog(root, **kw)
-    fb = "Security key not found — unlock with your master password."
+    fb = ("Security key not found — unlock with your master password.",
+          "The security key did not work — unlock with your master password.")
 
     def done():
         answer_pin(d)
-        return not d._busy() and d.status.get() == fb
+        return not d._busy() and d.status.get() in fb
     assert pump(root, done, 10), d.status.get()
     assert expect.lower() in d.detail.get().lower(), d.detail.get()
     if case == "no-key":

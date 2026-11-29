@@ -19,7 +19,7 @@ from . import sessions, keys, forward, client, sftp
 from .sessions import Session
 from .forward import ForwardSpec, parse_forward
 
-__version__ = "1.4.5"
+__version__ = "1.4.6"
 
 __all__ = [
     "SSHDeckError",
