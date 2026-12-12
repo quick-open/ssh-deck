@@ -316,6 +316,7 @@ print("PW", [s["name"] for s in masterkey.unlock({PW!r})])
 """)
     env = {k: v for k, v in os.environ.items() if k not in ("SSHDECK_CONFIG_DIR", "LOCALAPPDATA")}
     env["HOME"] = str(fresh)
+    env["USERPROFILE"] = str(fresh)    # Windows resolves ~ from USERPROFILE, not HOME
     pys = [sys.executable] + ([os.environ["SSHDECK_TEST_OTHER_PYTHON"]]
                               if os.environ.get("SSHDECK_TEST_OTHER_PYTHON") else [])
     for py in pys:                     # optionally: unlock with the OTHER fido2 major

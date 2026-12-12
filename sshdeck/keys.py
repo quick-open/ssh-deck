@@ -18,6 +18,7 @@ import os
 
 import paramiko
 
+from . import fileperm
 from .errors import SSHDeckError
 
 KEY_TYPES = ("ed25519", "rsa", "ecdsa")
@@ -66,10 +67,8 @@ def generate_keypair(type="ed25519", path=None, passphrase=None, bits=None,
     except Exception as exc:
         raise SSHDeckError(f"could not generate {ktype} key: {exc}")
 
-    try:
-        os.chmod(path, 0o600)
-    except Exception:
-        pass  # best-effort on platforms without POSIX perms
+    # POSIX 600; on Windows owner-only ACL (OpenSSH refuses an inherited one)
+    fileperm.restrict_to_owner(path)
 
     pub = _public_line(key, comment)
     pub_path = path + ".pub"

@@ -48,7 +48,7 @@ import struct
 import threading
 from typing import Optional, Tuple
 
-from . import passkey
+from . import fileperm, passkey
 
 SK_ED25519 = "sk-ssh-ed25519@openssh.com"
 SK_ECDSA = "sk-ecdsa-sha2-nistp256@openssh.com"
@@ -244,6 +244,8 @@ def write_handle(path: str, key: "SKKey", passphrase: Optional[str] = None,
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as fh:
         fh.write(pem)
+    # Windows: the mode above means nothing; OpenSSH refuses an inherited ACL
+    fileperm.restrict_to_owner(path)
     with open(path + ".pub", "w") as fh:
         fh.write(key.public_line() + "\n")
     return path, path + ".pub"

@@ -87,7 +87,8 @@ def test_handle_file_round_trip(tmp_path, pp):
     k = make(soft(), uv=True)
     path = str(tmp_path / "id_ed25519_sk")
     skkey.write_handle(path, k, pp)
-    assert oct(os.stat(path).st_mode & 0o777) == "0o600"
+    if os.name != "nt":                # Windows: the ACL is proven by ssh-keygen below
+        assert oct(os.stat(path).st_mode & 0o777) == "0o600"
     assert skkey.is_sk_file(path)
     back = skkey.SKKey.from_file(path, pp)
     assert (back.asbytes(), back.handle, back.flags, back.comment, back.application) == \

@@ -6,12 +6,12 @@ VSVersionInfo(
       StringTable('040904B0',
         [StringStruct('CompanyName', 'QuickOpen (quickopen.ai)'),
          StringStruct('FileDescription', 'SSHDeck — offline QuickOpen tool'),
-         StringStruct('FileVersion', '1.4.8.0'),
+         StringStruct('FileVersion', '1.4.9.0'),
          StringStruct('InternalName', 'SSHDeck'),
          StringStruct('LegalCopyright', 'Apache-2.0. 100% AI-built, published on QuickOpen.'),
          StringStruct('OriginalFilename', 'SSHDeck.exe'),
          StringStruct('ProductName', 'SSHDeck'),
-         StringStruct('ProductVersion', '1.4.8.0'),
+         StringStruct('ProductVersion', '1.4.9.0'),
          StringStruct('Comments', 'https://quickopen.ai/projects/ssh-deck')])
     ]),
     VarFileInfo([VarStruct('Translation', [1033, 1200])])
