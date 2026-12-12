@@ -26,11 +26,22 @@ def restrict_to_owner(path: str) -> bool:
         return False
     domain = os.environ.get("USERDOMAIN")
     who = f"{domain}\\{user}" if domain else user
+    # Explicit entries survive /inheritance:r: a file created inside a folder
+    # made with mode 0o700 (Python's mkdir on Windows, pytest's tmp dirs)
+    # carries its own OWNER RIGHTS entry, which OpenSSH also refuses. So the
+    # broad well-known principals are removed by SID as well.
+    broad = ["*S-1-3-4",       # OWNER RIGHTS
+             "*S-1-1-0",       # Everyone
+             "*S-1-5-11",      # Authenticated Users
+             "*S-1-5-32-545"]  # BUILTIN\Users
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
-        r = subprocess.run(
-            ["icacls", path, "/inheritance:r", "/grant:r", f"{who}:F"],
-            capture_output=True, text=True, timeout=30,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        return r.returncode == 0
+        for args in (["/inheritance:r", "/grant:r", f"{who}:F"],
+                     ["/remove:g"] + broad):
+            r = subprocess.run(["icacls", path] + args, capture_output=True,
+                               text=True, timeout=30, creationflags=flags)
+            if r.returncode != 0:
+                return False
+        return True
     except Exception:
         return False
